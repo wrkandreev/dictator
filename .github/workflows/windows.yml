@@ -44,7 +44,7 @@ jobs:
             }
             Push-Location windows
             try {
-              python verify.py
+              python -X utf8 verify.py
               if ($LASTEXITCODE -ne 0) { throw "Video transcription failed." }
             }
             finally {
