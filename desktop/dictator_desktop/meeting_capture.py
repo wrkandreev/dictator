@@ -107,17 +107,20 @@ class Track:
             self.last_packet = when
 
 
-def stop_on_eof(stop: threading.Event) -> None:
-    # The parent closes stdin when the user stops, or automatically if the parent exits.
-    # Avoid holding Python's buffered stdin lock if the worker exits on a device error.
-    os.read(sys.stdin.fileno(), 1)
-    stop.set()
+def read_controls(stop: threading.Event, blocks: queue.Queue) -> None:
+    # Keep controls in order with audio blocks. EOF also stops capture if the parent exits.
+    try:
+        while command := os.read(sys.stdin.fileno(), 1):
+            if command in (b"P", b"R"):
+                blocks.put((None, command, time.monotonic()))
+    finally:
+        stop.set()
 
 
 def capture(directory: Path, microphone: str, speaker: str) -> None:
     stop = threading.Event()
-    threading.Thread(target=stop_on_eof, args=(stop,), daemon=True).start()
     audio_blocks = queue.Queue(maxsize=256)
+    threading.Thread(target=read_controls, args=(stop, audio_blocks), daemon=True).start()
     failures: queue.SimpleQueue[str] = queue.SimpleQueue()
 
     with ExitStack() as stack:
@@ -174,8 +177,9 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
                 )
                 streams.append(stream)
                 stack.callback(stream.close)
+            started = time.monotonic()
             for track in tracks:
-                track.origin = time.monotonic()
+                track.origin = started
             for stream in streams:
                 if not stop.is_set():
                     stream.start_stream()
@@ -201,12 +205,15 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
             try:
                 if not all(opened.get(timeout=8) for _ in devices):
                     raise RuntimeError(failures.get_nowait())
+                started = time.monotonic()
                 for track in tracks:
-                    track.origin = time.monotonic()
+                    track.origin = started
             finally:
                 start_capture.set()
 
         emit(recording=True)
+        paused_at = None
+        resumed_at = None
         next_report = 0.0
         while not stop.is_set() or not audio_blocks.empty():
             try:
@@ -214,18 +221,38 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
             except queue.Empty:
                 pass
             else:
-                if samples.shape[1] > 1:
-                    mono = samples.mean(axis=1).astype("<i2")
-                else:
-                    mono = samples[:, 0]
-                tracks[index].write(mono, when)
+                if index is None:
+                    if samples == b"P" and paused_at is None:
+                        paused_at = when
+                        for track in tracks:
+                            track.peak = 0
+                    elif samples == b"R" and paused_at is not None:
+                        # Shift both clocks equally so Track.write won't fill the pause with silence.
+                        for track in tracks:
+                            track.origin += when - paused_at
+                        resumed_at = when
+                        paused_at = None
+                    next_report = 0.0
+                elif paused_at is None:
+                    track = tracks[index]
+                    if resumed_at is not None:
+                        # Drop any buffered frames that predate the resume command.
+                        keep = max(0, int((when - resumed_at) * track.rate))
+                        samples = samples[max(0, len(samples) - keep):]
+                    if len(samples):
+                        mono = samples.mean(axis=1).astype("<i2") if samples.shape[1] > 1 else samples[:, 0]
+                        track.write(mono, when)
             now = time.monotonic()
             if now >= next_report:
                 # The other stream can keep the queue busy after one device disconnects.
                 if streams and not all(stream.is_active() for stream in streams) and not stop.is_set():
                     failures.put("Одно из звуковых устройств отключилось.")
                     stop.set()
-                emit(levels=[track.peak if now - track.last_packet < 0.4 else 0 for track in tracks])
+                emit(
+                    elapsed=max(0, (paused_at if paused_at is not None else now) - tracks[0].origin),
+                    paused=paused_at is not None,
+                    levels=[track.peak if now - track.last_packet < 0.4 else 0 for track in tracks],
+                )
                 next_report = now + 0.1
         if not failures.empty():
             raise RuntimeError(failures.get_nowait())

@@ -9,12 +9,12 @@ from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from dictator_desktop.app import DictatorWindow
-from dictator_desktop.history import History
+from dictator_desktop.history import History, flac_duration
 from dictator_desktop.runtime import MeetingResult, Task
 
 
@@ -25,6 +25,16 @@ def save_meeting(history, root):
 
 
 class MeetingStorageTests(unittest.TestCase):
+    def test_duration_from_existing_flac(self):
+        with TemporaryDirectory() as directory:
+            audio = Path(directory) / "meeting.flac"
+            rate = 48000
+            samples = rate * 3700
+            audio.write_bytes(b"fLaC" + bytes(14) + ((rate << 44) | samples).to_bytes(8, "big"))
+            self.assertEqual(flac_duration(audio), 3700)
+            audio.write_bytes(b"fLaC")
+            self.assertIsNone(flac_duration(audio))
+
     def test_late_transcript_cannot_recreate_deleted_meeting(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -69,6 +79,8 @@ class MeetingWindowTests(unittest.TestCase):
         w = self.window
         record = self.open_processing_meeting()
         w.note.setPlainText("Черновик")
+        metadata = Qt.ItemDataRole.UserRole + 1
+        self.assertEqual(w.list.item(0).data(metadata)[2], "Записано")
         self.assertFalse(w.delete_button.isEnabled())
         self.assertFalse(w.copy_text_button.isEnabled())
         with patch.object(QMessageBox, "exec", side_effect=AssertionError("Unexpected deletion dialog")):
@@ -79,6 +91,7 @@ class MeetingWindowTests(unittest.TestCase):
         w.events.put(("done", "meeting", MeetingResult(record)))
         w.poll()
         self.assertEqual(w.transcript.toPlainText(), "Текст встречи")
+        self.assertEqual(w.list.item(0).data(metadata)[2], "Расшифровано")
         self.assertTrue(w.copy_text_button.isEnabled())
         self.assertTrue(w.delete_button.isEnabled())
         self.assertEqual(w.note.toPlainText(), "Черновик")
@@ -97,40 +110,74 @@ class MeetingWindowTests(unittest.TestCase):
         self.assertTrue(w.retry_meeting.isEnabled())
         self.assertFalse(w.copy_button.isEnabled())
 
-    def test_stop_hides_recording_indicators_before_transcription(self):
+    def start_capture(self):
         w = self.window
         stop = w.meeting_stop = Event()
-        w.update_meeting_controls()
+        with patch("dictator_desktop.app.threading.Thread.start"):
+            w.start("meeting", lambda *_: None)
+        self.assertIs(w.upload_states.currentWidget(), w.capture_page)
+        self.assertEqual(w.meeting_time.text(), "00:00:00")
+        self.assertFalse(w.meeting_pause.isEnabled())
+        return stop
+
+    def test_stop_hides_recording_indicators_before_transcription(self):
+        w = self.window
+        stop = self.start_capture()
         w.events.put(("meeting_capture", {"recording": True, "levels": [20, 70]}))
         w.poll()
-        self.assertFalse(w.mic_level.isHidden())
+        self.assertIs(w.upload_states.currentWidget(), w.capture_page)
+        self.assertEqual(w.mic_level.value(), 20)
         w.stop_meeting()
         self.assertTrue(stop.is_set())
-        for widget in (w.meeting_time, w.mic_level, w.output_level, w.meeting_end):
-            self.assertTrue(widget.isHidden())
+        self.assertTrue(w.capture_page.isHidden())
         self.assertEqual(w.rail_activity.text(), "Завершение записи")
 
-    def test_devices_load_if_meeting_page_was_opened_during_video_processing(self):
+    def test_pause_resume_and_stop_while_paused(self):
         w = self.window
-        w.operation = "video"
-        with patch.object(w, "refresh_devices") as refresh:
-            w.open_meeting()
-            refresh.assert_not_called()
-            w.finish("cancelled", "video")
-            refresh.assert_called_once()
+        stop = self.start_capture()
+        w.show_capture({"recording": True})
+        with patch.object(w.task, "set_paused", return_value=True) as send:
+            for paused in (True, False, True):
+                w.meeting_pause.click()
+                send.assert_called_with(paused)
+                self.assertFalse(w.meeting_pause.isEnabled())
+                w.show_capture({"elapsed": 3700, "paused": paused, "levels": [0, 0]})
+                self.assertEqual(w.meeting_time.text(), "01:01:40")
+                self.assertEqual(w.meeting_pause.text(), "Продолжить" if paused else "Пауза")
+                self.assertTrue(w.meeting_pause.isEnabled())
+        w.meeting_end.click()
+        self.assertTrue(stop.is_set())
 
-    def test_recovery_does_not_require_connected_devices(self):
+    def test_settings_remember_source_and_prevent_unintended_fallback(self):
         w = self.window
         w.task = None
         w.operation = ""
-        with (
-            patch.object(w.runtime, "has_pending_meeting", return_value=True),
-            patch.object(w, "refresh_devices") as refresh,
-        ):
-            w.update_meeting_controls()
-            w.open_meeting()
-            refresh.assert_not_called()
+        devices = {
+            "microphones": [["m", "Микрофон"]],
+            "outputs": [["a", "Динамики"], ["b", "Наушники"]],
+            "default_microphone": "m", "default_output": "a",
+        }
+        w.fill_devices(devices, "")
+        self.assertTrue(w.meeting_record.isEnabled())
+        self.assertTrue(w.upload_page.isAncestorOf(w.meeting_record))
+        self.assertTrue(w.settings_page.isAncestorOf(w.mic_choice))
+        w.output_choice.setCurrentIndex(1)
+        w.fill_devices(devices, "")
+        self.assertEqual(w.output_choice.currentData(), "b")
+        w.fill_devices(dict(devices, outputs=devices["outputs"][:1]), "")
+        self.assertFalse(w.meeting_record.isEnabled())
+        self.assertIsNone(w.output_choice.currentData())
+
+    def test_device_failure_does_not_block_video_or_recovery(self):
+        w = self.window
+        with patch.object(w, "refresh_devices") as refresh:
+            w.finish("done", "prepare")
+            refresh.assert_called_once()
+        with patch.object(w.runtime, "has_pending_meeting", return_value=True):
+            w.fill_devices(None, "No audio service")
+            self.assertTrue(w.choose_button.isEnabled())
             self.assertFalse(w.meeting_recover.isHidden())
+            self.assertTrue(w.meeting_record.isHidden())
 
     def test_exit_when_worker_finishes_in_confirmation_dialog(self):
         w = self.window

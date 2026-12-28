@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from dictator_desktop.history import History, search_terms
+from dictator_desktop.history import History, flac_duration, search_terms
 from dictator_desktop.runtime import Runtime, Task
 
 
@@ -101,6 +101,7 @@ def main(executable: Path) -> None:
             audio = history.audio / meeting.audio_name
             transcript = history.transcripts / meeting.transcript_name
             assert audio.is_file() and transcript.is_file() and not runtime.has_pending_meeting()
+            assert (flac_duration(audio) or 0) > 1, "Missing meeting duration"
             history.save_note(meeting.id, "Запись встречи")
             assert History(data_dir).list()[0].note == "Запись встречи"
             history.delete(meeting.id)

@@ -20,6 +20,22 @@ class Recording:
     audio_name: str = ""
 
 
+def flac_duration(path: Path) -> float | None:
+    """Read the fixed STREAMINFO fields, including for meetings saved before v0.3."""
+    try:
+        with path.open("rb") as audio:
+            header = audio.read(26)
+    except OSError:
+        return None
+    if len(header) != 26 or header[:4] != b"fLaC" or header[4] & 0x7F:
+        return None
+    # 20 bits sample rate, 8 bits channel count and depth, 36 bits total samples.
+    fields = int.from_bytes(header[18:26], "big")
+    rate = fields >> 44
+    samples = fields & ((1 << 36) - 1)
+    return samples / rate if rate and samples else None
+
+
 def search_text(text: str) -> str:
     return text.casefold().replace("ё", "е")
 

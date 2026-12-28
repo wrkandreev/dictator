@@ -3,27 +3,26 @@ import queue
 import sqlite3
 import sys
 import threading
-import time
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QLockFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from dictator_desktop.history import History, Recording, search_terms
+from dictator_desktop.history import History, Recording, flac_duration, search_terms
 from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
-from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, icon
+from dictator_desktop.ui import ACCENT, INK, STYLE, DeviceChoice, DropArea, HistoryRow, icon
 
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
 LEFT = Qt.AlignmentFlag.AlignLeft
-MEETING_JOBS = {"meeting_devices", "meeting", "meeting_recover", "meeting_retry"}
+MEETING_JOBS = {"meeting", "meeting_recover", "meeting_retry"}
 
 
 def label(text: str = "", style: str = "", muted: bool = False) -> QLabel:
@@ -40,7 +39,7 @@ def button(text: str, action, style: str = "", glyph: str | None = None) -> QPus
     widget.clicked.connect(action)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
     if glyph:
-        color = {"nav": "#e0ece4", "danger": "#943d36", "primary": "#ffffff"}.get(style, ACCENT)
+        color = {"nav": "#e0ece4", "danger": "#943d36", "primary": "#ffffff", "stop": "#ffffff"}.get(style, ACCENT)
         widget.setIcon(icon(glyph, color))
         widget.setIconSize(QSize(17, 17))
     return widget
@@ -55,6 +54,12 @@ def column(widget: QWidget, margins: tuple[int, int, int, int], spacing: int) ->
 
 def format_date(record: Recording) -> str:
     return datetime.fromisoformat(record.created_at).astimezone().strftime("%d.%m.%Y  ·  %H:%M")
+
+
+def duration_text(seconds: float) -> str:
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
 def transcript_html(text: str) -> str:
@@ -92,10 +97,12 @@ class DictatorWindow(QMainWindow):
         self.search_version = 0
         self.search_cancel: threading.Event | None = None
         self.meeting_stop: threading.Event | None = None
-        self.meeting_started: float | None = None
+        self.paused = False
         self.meeting_saved: Recording | None = None
-        self.meeting_error = ""
-        self.devices_requested = False
+        self.settings = QSettings(str(data_dir / "settings.ini"), QSettings.Format.IniFormat)
+        self.device_task: Task | None = None
+        self.durations: dict[str, str] = {}
+        self.transcribed: set[str] = set()
 
         self.setWindowTitle("Dictator")
         self.setWindowIcon(icon("brand"))
@@ -130,10 +137,10 @@ class DictatorWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.setObjectName("pages")
         self.upload_page = self.build_upload()
-        self.meeting_page = self.build_meeting() if self.nav_meeting is not None else None
+        self.settings_page = self.build_settings() if self.nav_settings is not None else None
         self.history_page = self.build_history()
         self.detail_page = self.build_detail()
-        for page in (self.upload_page, self.meeting_page, self.history_page, self.detail_page):
+        for page in (self.upload_page, self.settings_page, self.history_page, self.detail_page):
             if page is not None:
                 self.pages.addWidget(page)
         row.addWidget(self.pages, 1)
@@ -160,12 +167,12 @@ class DictatorWindow(QMainWindow):
         layout.addSpacing(23)
 
         self.nav_upload = button("Новая запись", lambda: self.navigate(self.upload_page), "nav", "add")
-        self.nav_meeting = (
-            button("Встреча", self.open_meeting, "nav", "microphone")
+        self.nav_settings = (
+            button("Настройки", lambda: self.navigate(self.settings_page), "nav", "settings")
             if sys.platform in {"win32", "linux"} else None
         )
         self.nav_history = button("История", lambda: self.navigate(self.history_page), "nav", "history")
-        for item in (self.nav_upload, self.nav_meeting, self.nav_history):
+        for item in (self.nav_upload, self.nav_history, self.nav_settings):
             if item is not None:
                 item.setCheckable(True)
                 layout.addWidget(item)
@@ -184,39 +191,59 @@ class DictatorWindow(QMainWindow):
     def build_upload(self) -> QWidget:
         page = QWidget()
         layout = column(page, (38, 34, 38, 24), 19)
-        layout.addWidget(label("Новая стенограмма", "pageTitle"))
+        layout.addWidget(label("Новая запись", "pageTitle"))
+        self.upload_states = QStackedWidget()
+        layout.addWidget(self.upload_states, 1)
+        idle = QWidget()
+        choices = QHBoxLayout(idle)
+        choices.setContentsMargins(0, 0, 0, 0)
+        choices.setSpacing(18)
         self.drop = DropArea()
         self.drop.file_dropped.connect(lambda path: self.start_video(Path(path)))
-        self.drop.setMinimumHeight(340)
-        card = column(self.drop, (28, 20, 28, 20), 0)
-        self.upload_states = QStackedWidget()
-        card.addWidget(self.upload_states)
-        layout.addWidget(self.drop, 1)
-
-        idle = QWidget()
-        idle_layout = column(idle, (0, 0, 0, 0), 0)
+        choices.addWidget(self.drop, 1)
+        idle_layout = column(self.drop, (12, 20, 12, 20), 0)
         idle_layout.addStretch()
-        mark = QFrame()
-        mark.setObjectName("uploadMark")
-        mark.setFixedSize(56, 56)
-        mark_layout = column(mark, (0, 0, 0, 0), 0)
-        glyph = label()
-        glyph.setPixmap(icon("upload").pixmap(27))
-        mark_layout.addWidget(glyph, 0, Qt.AlignmentFlag.AlignCenter)
-        idle_layout.addWidget(mark, 0, CENTER)
-        idle_layout.addSpacing(16)
-        idle_layout.addWidget(label("Перетащите видео сюда", "cardTitle"), 0, CENTER)
-        idle_layout.addSpacing(6)
-        idle_layout.addWidget(label("MP4, MOV, MKV, AVI, WebM", "small", True), 0, CENTER)
-        idle_layout.addSpacing(23)
-        self.choose_button = button("Выбрать видео", self.choose_file, "primary")
-        self.choose_button.setMinimumWidth(146)
+        self.choose_button = button("", self.choose_file, "filePicker")
+        self.choose_button.setAccessibleName("Выбрать видео")
+        self.choose_button.setFixedSize(112, 112)
+        self.choose_button.setIcon(icon("upload", "#ffffff"))
+        self.choose_button.setIconSize(QSize(38, 38))
         self.choose_button.setEnabled(False)
         idle_layout.addWidget(self.choose_button, 0, CENTER)
+        idle_layout.addSpacing(19)
+        idle_layout.addWidget(label("Выбрать видео", "cardTitle"), 0, CENTER)
+        idle_layout.addSpacing(6)
+        idle_layout.addWidget(label("Или перетащите файл сюда", "small", True), 0, CENTER)
+        self.drop.clicked.connect(self.choose_file)
+        self.drop.setCursor(Qt.CursorShape.PointingHandCursor)
         idle_layout.addStretch()
+        if self.nav_settings is not None:
+            record = QFrame()
+            record.setObjectName("surface")
+            choices.addWidget(record, 1)
+            live = column(record, (12, 20, 12, 20), 0)
+            live.addStretch()
+            self.meeting_record = button("REC", self.start_meeting, "record")
+            self.meeting_record.setAccessibleName("Начать запись встречи")
+            self.meeting_record.setFixedSize(112, 112)
+            self.meeting_record.setEnabled(False)
+            live.addWidget(self.meeting_record, 0, CENTER)
+            live.addSpacing(19)
+            self.record_heading = label("Записать встречу", "cardTitle")
+            live.addWidget(self.record_heading, 0, CENTER)
+            live.addSpacing(6)
+            self.record_hint = label("Микрофон и звук компьютера", "small", True)
+            self.record_hint.setWordWrap(True)
+            self.record_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            live.addWidget(self.record_hint)
+            self.meeting_recover = button("Сохранить запись", self.recover_meeting, "primary")
+            self.meeting_recover.hide()
+            live.addWidget(self.meeting_recover, 0, CENTER)
+            live.addStretch()
         self.upload_states.addWidget(idle)
 
-        busy = QWidget()
+        busy = QFrame()
+        busy.setObjectName("surface")
         busy_layout = column(busy, (0, 0, 0, 0), 0)
         busy_layout.addStretch()
         self.job_title = label("Подготовка приложения", "cardTitle")
@@ -249,6 +276,9 @@ class DictatorWindow(QMainWindow):
         busy_layout.addWidget(self.cancel_button, 0, CENTER)
         busy_layout.addStretch()
         self.upload_states.addWidget(busy)
+        if self.nav_settings is not None:
+            self.capture_page = self.build_capture()
+            self.upload_states.addWidget(self.capture_page)
 
         footer = QHBoxLayout()
         self.upload_notice = label("Распознавание выполняется на этом компьютере.", "small", True)
@@ -262,74 +292,75 @@ class DictatorWindow(QMainWindow):
         layout.addLayout(footer)
         return page
 
-    def build_meeting(self) -> QWidget:
-        page = QWidget()
-        layout = column(page, (38, 34, 38, 24), 19)
-        layout.addWidget(label("Встреча", "pageTitle"))
-        card = QFrame()
-        card.setObjectName("surface")
-        outer = column(card, (24, 24, 24, 24), 0)
+    def build_capture(self) -> QWidget:
+        page = QFrame()
+        page.setObjectName("surface")
+        outer = column(page, (20, 20, 20, 20), 0)
         outer.addStretch()
-        body = QWidget()
-        body.setFixedWidth(420)
-        controls = column(body, (0, 0, 0, 0), 10)
-        controls.addWidget(label("Запись встречи", "cardTitle"))
-        intro = label("В запись попадут микрофон и весь звук выбранного устройства воспроизведения.", muted=True)
-        intro.setWordWrap(True)
-        intro.setMinimumHeight(38)
-        controls.addWidget(intro)
-        controls.addSpacing(8)
-        self.mic_choice, self.output_choice = QComboBox(), QComboBox()
+        self.capture_status = label("Идёт запись", "liveStatus")
+        outer.addWidget(self.capture_status, 0, CENTER)
+        self.meeting_time = label("00:00:00", "recordingTime")
+        outer.addWidget(self.meeting_time, 0, CENTER)
+        outer.addSpacing(24)
         self.mic_level, self.output_level = QProgressBar(), QProgressBar()
-        for title, choice, meter in (
-            ("Микрофон", self.mic_choice, self.mic_level),
-            ("Наушники или динамики", self.output_choice, self.output_level),
-        ):
-            controls.addWidget(label(title, "sectionTitle"))
-            choice.setAccessibleName(title)
-            choice.currentIndexChanged.connect(self.update_meeting_controls)
-            controls.addWidget(choice)
+        for title, meter in (("Микрофон", self.mic_level), ("Системный звук", self.output_level)):
+            line = QWidget()
+            line.setFixedWidth(360)
+            row = QHBoxLayout(line)
+            row.setContentsMargins(0, 5, 0, 5)
+            row.addWidget(label(title, "small", True))
+            meter.setAccessibleName(title)
             meter.setTextVisible(False)
-            meter.setFixedHeight(5)
+            meter.setFixedSize(222, 6)
             meter.setRange(0, 100)
             meter.setValue(0)
-            meter.hide()
-            controls.addWidget(meter)
-
-        self.meeting_stage = label("Подготовка приложения", muted=True)
-        self.meeting_stage.setWordWrap(True)
-        self.meeting_stage.setMinimumHeight(20)
-        self.meeting_time = label(style="recordingTime")
-        self.meeting_time.hide()
-        info = QHBoxLayout()
-        info.addWidget(self.meeting_stage, 1)
-        info.addWidget(self.meeting_time)
-        controls.addSpacing(8)
-        controls.addLayout(info)
-        self.meeting_progress = QProgressBar()
-        self.meeting_progress.setFixedHeight(6)
-        self.meeting_progress.setTextVisible(False)
-        self.meeting_progress.hide()
-        controls.addWidget(self.meeting_progress)
-
+            row.addWidget(meter)
+            outer.addWidget(line, 0, CENTER)
+        outer.addSpacing(35)
         actions = QHBoxLayout()
-        self.meeting_record = button("Начать запись", self.start_meeting, "primary", "microphone")
-        self.meeting_record.setEnabled(False)
-        self.meeting_end = button("Завершить запись", self.stop_meeting, "stop")
-        self.meeting_cancel = button("Отменить обработку", self.cancel)
-        self.meeting_refresh = button("Обновить устройства", self.refresh_devices)
-        self.meeting_recover = button("Сохранить незавершённую запись", self.recover_meeting, "primary")
-        self.meeting_details = button("Подробнее", self.show_meeting_error)
-        for control in (self.meeting_record, self.meeting_end, self.meeting_cancel, self.meeting_refresh,
-                        self.meeting_recover, self.meeting_details):
-            actions.addWidget(control)
-            if control not in (self.meeting_record, self.meeting_refresh):
-                control.hide()
+        actions.setSpacing(14)
+        self.meeting_pause = button("Пауза", self.toggle_pause, glyph="pause")
+        self.meeting_end = button("Стоп", self.stop_meeting, "stop", "stop")
         actions.addStretch()
-        controls.addLayout(actions)
-        outer.addWidget(body, 0, CENTER)
+        for control in (self.meeting_pause, self.meeting_end):
+            control.setFixedSize(160, 48)
+            actions.addWidget(control)
+        actions.addStretch()
+        outer.addLayout(actions)
         outer.addStretch()
+        return page
+
+    def build_settings(self) -> QWidget:
+        page = QWidget()
+        layout = column(page, (38, 34, 38, 24), 19)
+        layout.addWidget(label("Настройки", "pageTitle"))
+        card = QFrame()
+        card.setObjectName("surface")
         layout.addWidget(card, 1)
+        controls = column(card, (30, 30, 30, 30), 10)
+        controls.addWidget(label("Звук встречи", "cardTitle"))
+        intro = label("В запись попадут микрофон и весь звук выбранных наушников или динамиков.", muted=True)
+        intro.setWordWrap(True)
+        controls.addWidget(intro)
+        self.mic_choice, self.output_choice = DeviceChoice(), DeviceChoice()
+        for title, choice in (("Микрофон", self.mic_choice), ("Наушники или динамики", self.output_choice)):
+            controls.addSpacing(12)
+            controls.addWidget(label(title, "sectionTitle"))
+            choice.setAccessibleName(title)
+            choice.setPlaceholderText("Выберите устройство")
+            choice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            choice.setMaximumWidth(540)
+            choice.setEnabled(False)
+            choice.currentIndexChanged.connect(self.save_devices)
+            controls.addWidget(choice)
+        controls.addSpacing(12)
+        self.meeting_refresh = button("Обновить устройства", self.refresh_devices)
+        self.meeting_refresh.setEnabled(False)
+        controls.addWidget(self.meeting_refresh, 0, LEFT)
+        self.device_status = label("Подготовка приложения", "small", True)
+        self.device_status.setWordWrap(True)
+        controls.addWidget(self.device_status)
+        controls.addStretch()
         return page
 
     def build_history(self) -> QWidget:
@@ -453,14 +484,21 @@ class DictatorWindow(QMainWindow):
         self.pages.setCurrentWidget(page)
         self.nav_upload.setChecked(page is self.upload_page)
         self.nav_history.setChecked(page in (self.history_page, self.detail_page))
-        if self.nav_meeting is not None:
-            self.nav_meeting.setChecked(page is self.meeting_page)
-        active_page = self.meeting_page if self.operation in MEETING_JOBS else self.upload_page
-        self.rail_activity.setVisible(self.task is not None and page is not active_page)
+        if self.nav_settings is not None:
+            self.nav_settings.setChecked(page is self.settings_page)
+        self.rail_activity.setVisible(self.task is not None and page is not self.upload_page)
         return True
 
     def load_history(self) -> None:
         self.records = {record.id: record for record in self.history.list()}
+        self.transcribed = {
+            r.id for r in self.records.values() if (self.history.transcripts / r.transcript_name).is_file()
+        }
+        for record in self.records.values():
+            if record.audio_name and record.id not in self.durations:
+                length = flac_duration(self.history.audio / record.audio_name)
+                if length is not None:
+                    self.durations[record.id] = duration_text(length)
         self.list.clear()
         self.queue_search()
 
@@ -472,7 +510,11 @@ class DictatorWindow(QMainWindow):
             preview = matches[record.id] if matches is not None else " ".join(record.note.split())
             item = QListWidgetItem(record.source_name)
             item.setData(Qt.ItemDataRole.UserRole, record.id)
-            item.setData(Qt.ItemDataRole.UserRole + 1, (preview, format_date(record)))
+            info = self.durations.get(record.id, "—") if record.audio_name else format_date(record)
+            found = record.id in self.transcribed
+            status = "Расшифровано" if found else ("Записано" if record.audio_name else "Нет TXT")
+            item.setData(Qt.ItemDataRole.UserRole + 1, (preview, info, status, bool(record.audio_name)))
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{record.source_name}, {info}, {status}")
             item.setToolTip(escape(record.source_name))
             self.list.addItem(item)
         self.history_empty_title.setText("Ничего не найдено" if matches is not None else "Записей пока нет")
@@ -556,6 +598,7 @@ class DictatorWindow(QMainWindow):
         except (OSError, sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Не удалось удалить запись", str(error))
             return
+        self.durations.pop(record.id, None)
         if self.selected == record.id:
             self.selected = None
             self.transcript_text = ""
@@ -569,8 +612,8 @@ class DictatorWindow(QMainWindow):
         record = self.records[identifier]
         self.selected = record.id
         self.record_title.setText(record.source_name)
-        self.record_date.setText(format_date(record))
-        self.record_date.setVisible(not record.audio_name)
+        self.record_date.setText(self.durations.get(record.id, "") if record.audio_name else format_date(record))
+        self.record_date.setVisible(bool(self.record_date.text()))
         self.detail_notice.clear()
         self.display_transcript(record)
         self.note.setPlainText(record.note)
@@ -586,7 +629,7 @@ class DictatorWindow(QMainWindow):
         have_audio = bool(record.audio_name) and (self.history.audio / record.audio_name).is_file()
         self.play_meeting.setVisible(have_audio)
         self.retry_meeting.setVisible(
-            have_audio and not processing and not path.is_file() and self.meeting_page is not None
+            have_audio and not processing and not path.is_file() and self.settings_page is not None
         )
         self.retry_meeting.setEnabled(self.ready and self.task is None)
         try:
@@ -650,60 +693,87 @@ class DictatorWindow(QMainWindow):
         except OSError as error:
             QMessageBox.warning(self, "Папка стенограмм", str(error))
 
-    def open_meeting(self) -> None:
-        if self.navigate(self.meeting_page):
-            self.ensure_devices()
-
-    def ensure_devices(self) -> None:
-        if self.pages.currentWidget() is not self.meeting_page or not self.ready or self.task is not None:
-            return
-        if self.runtime.has_pending_meeting():
-            self.meeting_stage.setText("Найдена незавершённая запись встречи")
-        elif not self.devices_requested:
-            self.refresh_devices()
-
     def update_meeting_controls(self) -> None:
-        if self.meeting_page is None:
+        if self.settings_page is None:
             return
-        idle = self.task is None
-        pending = idle and self.ready and self.runtime.has_pending_meeting()
-        can_select = idle and self.ready and not pending
+        idle = self.task is None and self.ready
+        pending = idle and self.runtime.has_pending_meeting()
+        available = self.device_task is None and self.ready
+        can_select = available and self.meeting_stop is None
         self.mic_choice.setEnabled(can_select)
         self.output_choice.setEnabled(can_select)
         self.meeting_refresh.setEnabled(can_select)
-        self.meeting_refresh.setVisible(idle and not pending)
         self.meeting_recover.setVisible(pending)
-        self.meeting_record.setVisible(idle and not pending)
-        self.meeting_record.setEnabled(
-            can_select and self.mic_choice.currentData() is not None and self.output_choice.currentData() is not None
-        )
-        self.meeting_end.setVisible(self.operation == "meeting" and self.meeting_stop is not None
-                                    and not self.meeting_stop.is_set())
-        self.meeting_cancel.setVisible(self.operation in {"meeting_recover", "meeting_retry"}
-                                       or (self.operation == "meeting" and self.meeting_saved is not None))
-        self.retry_meeting.setEnabled(idle and self.ready)
+        self.record_heading.setText("Восстановление" if pending else "Записать встречу")
+        self.meeting_record.setVisible(not pending)
+        configured = self.mic_choice.currentData() is not None and self.output_choice.currentData() is not None
+        self.meeting_record.setEnabled(idle and available and configured and not pending)
+        if pending:
+            hint = "Найдена незавершённая запись"
+        elif not available:
+            hint = "Поиск устройств…"
+        elif not configured:
+            hint = "Выберите устройства в настройках"
+        else:
+            hint = "Микрофон и звук компьютера"
+        self.record_hint.setText(hint)
+        self.retry_meeting.setEnabled(idle)
+        if self.operation in MEETING_JOBS:
+            self.cancel_button.setVisible(self.operation != "meeting" or self.meeting_saved is not None)
 
     def refresh_devices(self) -> None:
-        if self.task is None and self.ready:
-            self.devices_requested = True
-            self.start("meeting_devices", lambda task, _: self.runtime.meeting_devices(task))
+        if not self.ready or self.device_task is not None or self.meeting_stop is not None:
+            return
+        task = self.device_task = Task()
+        self.device_status.setText("Поиск устройств…")
+        self.update_meeting_controls()
 
-    def fill_devices(self, devices: dict) -> None:
-        for choice, items, default in (
-            (self.mic_choice, devices["microphones"], devices["default_microphone"]),
-            (self.output_choice, devices["outputs"], devices["default_output"]),
-        ):
-            previous = choice.currentData()
+        def run() -> None:
+            try:
+                devices = self.runtime.meeting_devices(task)
+            except Cancelled:
+                return
+            except Exception as error:
+                self.events.put(("devices", None, str(error)))
+            else:
+                self.events.put(("devices", devices, ""))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def save_devices(self) -> None:
+        for key, choice in (("microphone", self.mic_choice), ("output", self.output_choice)):
+            if choice.currentData() is not None:
+                self.settings.setValue(key, choice.currentData())
+        self.settings.sync()
+        self.device_status.setText("Настройки сохранены" if self.settings.status() == QSettings.Status.NoError
+                                   else "Не удалось сохранить настройки")
+        self.update_meeting_controls()
+
+    def fill_devices(self, devices: dict | None, error: str) -> None:
+        self.device_task = None
+        for key, choice in (("microphone", self.mic_choice), ("output", self.output_choice)):
             choice.blockSignals(True)
             choice.clear()
-            for identifier, name in items:
-                choice.addItem(name, identifier)
-            candidate = choice.findData(previous)
-            choice.setCurrentIndex(candidate if candidate >= 0 else max(0, choice.findData(default)))
+            if devices:
+                for identifier, name in devices[key + "s"]:
+                    choice.addItem(name, identifier)
+                previous = self.settings.value(key)
+                index = choice.findData(previous or devices["default_" + key])
+                # Never silently replace a device explicitly chosen by the user.
+                choice.setCurrentIndex(index if previous else max(0, index))
             choice.blockSignals(False)
+        if error:
+            message = "Не удалось получить список устройств. Проверьте подключение и повторите поиск."
+        elif self.mic_choice.currentData() is None or self.output_choice.currentData() is None:
+            message = "Выберите доступный микрофон и устройство воспроизведения."
+        else:
+            message = "Изменения сохраняются автоматически."
+        self.device_status.setToolTip(error[-1500:])
+        self.device_status.setText(message)
+        self.update_meeting_controls()
 
     def start_meeting(self) -> None:
-        if self.task is not None or not self.ready:
+        if self.task is not None or not self.ready or self.device_task is not None:
             return
         microphone, speaker = self.mic_choice.currentData(), self.output_choice.currentData()
         if microphone is None or speaker is None:
@@ -714,6 +784,25 @@ class DictatorWindow(QMainWindow):
             lambda data: self.events.put(("meeting_capture", data)),
             lambda record: self.events.put(("meeting_audio", record)),
         ))
+
+    def toggle_pause(self) -> None:
+        if self.meeting_stop is not None and self.task is not None and self.task.set_paused(not self.paused):
+            self.meeting_pause.setEnabled(False)
+
+    def show_capture(self, capture: dict) -> None:
+        paused = capture.get("paused", False)
+        if paused != self.paused or capture.get("recording"):
+            self.paused = paused
+            self.meeting_pause.setText("Продолжить" if paused else "Пауза")
+            self.meeting_pause.setIcon(icon("play" if paused else "pause"))
+            self.meeting_pause.setEnabled(True)
+            self.capture_status.setText("На паузе" if paused else "Идёт запись")
+        if "levels" in capture:
+            self.mic_level.setValue(capture["levels"][0])
+            self.output_level.setValue(capture["levels"][1])
+        stamp = duration_text(capture.get("elapsed", 0))
+        self.meeting_time.setText(stamp)
+        self.rail_activity.setText(f"{self.capture_status.text()} · {stamp}")
 
     def stop_meeting(self) -> None:
         if self.operation == "meeting" and self.meeting_stop is not None:
@@ -735,16 +824,11 @@ class DictatorWindow(QMainWindow):
 
     def retry_meeting_audio(self) -> None:
         record = self.records.get(self.selected)
-        if record is not None and self.ready and self.task is None and self.navigate(self.meeting_page):
+        if record is not None and self.ready and self.task is None and self.navigate(self.upload_page):
             self.start("meeting_retry", lambda task, progress: self.runtime.transcribe_meeting(
                 record, self.history, task, progress,
             ))
             self.meeting_saved = record
-
-    def show_meeting_error(self) -> None:
-        dialog = QMessageBox(QMessageBox.Icon.Warning, "Встреча", self.meeting_stage.text(), parent=self)
-        dialog.setDetailedText(self.meeting_error[-3000:])
-        dialog.exec()
 
     def choose_file(self) -> None:
         if not self.ready or self.task is not None:
@@ -777,30 +861,33 @@ class DictatorWindow(QMainWindow):
         self.choose_button.setEnabled(False)
         self.drop.setAcceptDrops(False)
         self.cancel_button.setEnabled(True)
-        if operation in MEETING_JOBS:
-            self.meeting_saved = None
-            self.meeting_details.hide()
-            self.meeting_cancel.setEnabled(True)
-            self.rail_activity.setVisible(self.pages.currentWidget() is not self.meeting_page)
-            status = {
-                "meeting_devices": "Поиск устройств",
-                "meeting": "Подключение устройств",
-                "meeting_recover": "Восстановление аудиозаписи",
-                "meeting_retry": "Подготовка аудиозаписи",
-            }[operation]
-            self.show_progress(status, None)
+        self.error_button.hide()
+        self.retry_button.hide()
+        self.upload_notice.clear()
+        self.cancel_button.show()
+        self.meeting_saved = None
+        heading, stage = {
+            "prepare": ("Подготовка приложения", "Инициализация"),
+            "video": ("Расшифровка видео", "Открытие видео"),
+            "meeting": ("Запись встречи", "Подключение устройств"),
+            "meeting_recover": ("Восстановление встречи", "Сохранение аудиозаписи"),
+            "meeting_retry": ("Расшифровка встречи", "Подготовка аудиозаписи"),
+        }[operation]
+        self.job_title.setText(heading)
+        self.job_filename.setText(filename)
+        self.job_filename.setVisible(bool(filename))
+        self.rail_activity.setVisible(self.pages.currentWidget() is not self.upload_page)
+        if operation == "meeting":
+            self.paused = False
+            self.capture_status.setText(stage)
+            self.rail_activity.setText(stage)
+            self.meeting_time.setText("00:00:00")
+            self.meeting_pause.setText("Пауза")
+            self.meeting_pause.setIcon(icon("pause"))
+            self.meeting_pause.setEnabled(False)
+            self.upload_states.setCurrentWidget(self.capture_page)
         else:
-            self.error_button.hide()
-            self.retry_button.hide()
-            self.upload_notice.clear()
-            heading = "Подготовка приложения" if operation == "prepare" else "Расшифровка видео"
-            self.job_title.setText(heading)
-            self.job_filename.setText(filename)
-            self.job_filename.setVisible(bool(filename))
-            self.rail_activity.setText(heading)
-            self.rail_activity.setVisible(self.pages.currentWidget() is not self.upload_page)
-            self.upload_states.setCurrentIndex(1)
-            self.show_progress("Инициализация" if operation == "prepare" else "Открытие видео", None)
+            self.show_progress(stage, None)
         self.update_meeting_controls()
 
         def progress(stage: str, amount: float | None) -> None:
@@ -824,18 +911,15 @@ class DictatorWindow(QMainWindow):
         threading.Thread(target=run, daemon=True).start()
 
     def show_progress(self, stage: str, amount: float | None) -> None:
-        if self.operation in MEETING_JOBS:
-            if self.meeting_stop is not None and self.meeting_stop.is_set():
-                self.hide_capture()
-                self.update_meeting_controls()
-            self.rail_activity.setText(stage)
-            self.meeting_stage.setText(stage)
-            self.meeting_progress.show()
-            meter = self.meeting_progress
-        else:
-            self.job_stage.setText(stage)
-            self.job_percent.setText("" if amount is None else f"{int(amount)}%")
-            meter = self.progress
+        if self.meeting_stop is not None and self.meeting_stop.is_set():
+            self.meeting_stop = None
+            self.job_title.setText("Обработка встречи")
+            self.update_meeting_controls()
+        self.upload_states.setCurrentIndex(1)
+        self.rail_activity.setText(stage)
+        self.job_stage.setText(stage)
+        self.job_percent.setText("" if amount is None else f"{int(amount)}%")
+        meter = self.progress
         if amount is None:
             meter.setRange(0, 0)
         else:
@@ -843,14 +927,6 @@ class DictatorWindow(QMainWindow):
             meter.setValue(max(0, min(100, int(amount))))
 
     def poll(self) -> None:
-        if self.meeting_started is not None and self.meeting_stop is not None and not self.meeting_stop.is_set():
-            elapsed = int(time.monotonic() - self.meeting_started)
-            hours, remainder = divmod(elapsed, 3600)
-            minutes, seconds = divmod(remainder, 60)
-            time_label = f"{hours:02}:{minutes:02}:{seconds:02}"
-            if self.meeting_time.text() != time_label:
-                self.meeting_time.setText(time_label)
-                self.rail_activity.setText(f"Идёт запись · {time_label}")
         while True:
             try:
                 event, *data = self.events.get_nowait()
@@ -865,19 +941,12 @@ class DictatorWindow(QMainWindow):
                 if version == self.search_version and not self.closing:
                     self.render_history(matches)
                 continue
+            if event == "devices":
+                self.fill_devices(*data)
+                continue
             if event == "meeting_capture":
-                capture, = data
                 if self.meeting_stop is not None and not self.meeting_stop.is_set():
-                    if capture.get("recording"):
-                        self.meeting_started = time.monotonic()
-                        self.meeting_progress.hide()
-                        self.meeting_stage.setText("Идёт запись")
-                        self.meeting_time.show()
-                        self.mic_level.show()
-                        self.output_level.show()
-                    if "levels" in capture:
-                        self.mic_level.setValue(capture["levels"][0])
-                        self.output_level.setValue(capture["levels"][1])
+                    self.show_capture(*data)
                 continue
             if event == "meeting_audio":
                 self.meeting_saved, = data
@@ -894,14 +963,10 @@ class DictatorWindow(QMainWindow):
         self.task = None
         self.operation = ""
         self.rail_activity.hide()
-        if operation in MEETING_JOBS:
-            self.finish_meeting(event, operation, result)
-            self.choose_button.setEnabled(self.ready)
-            self.drop.setAcceptDrops(self.ready)
-            self.update_meeting_controls()
-            return
         self.upload_states.setCurrentIndex(0)
-        if event == "error":
+        if operation in MEETING_JOBS:
+            notice = self.finish_meeting(event, result)
+        elif event == "error":
             self.error = str(result)
             self.error_button.show()
             notice = "Не удалось подготовить приложение" if operation == "prepare" else "Не удалось обработать видео"
@@ -922,51 +987,35 @@ class DictatorWindow(QMainWindow):
         self.drop.setAcceptDrops(self.ready)
         self.retry_button.setVisible(not self.ready)
         self.update_meeting_controls()
-        if self.meeting_page is not None and operation == "prepare":
-            self.meeting_stage.setText("Выберите устройства для записи" if self.ready else "Сначала подготовьте приложение")
-        self.ensure_devices()
+        if self.settings_page is not None and operation == "prepare" and self.ready:
+            self.refresh_devices()
 
-    def hide_capture(self) -> None:
+    def finish_meeting(self, event: str, result) -> str:
         self.meeting_stop = None
-        self.meeting_started = None
-        self.meeting_time.clear()
-        for widget in (self.meeting_time, self.mic_level, self.output_level):
-            widget.hide()
         self.mic_level.setValue(0)
         self.output_level.setValue(0)
-
-    def finish_meeting(self, event: str, operation: str, result) -> None:
-        self.hide_capture()
-        self.meeting_progress.hide()
         if event == "error":
-            self.meeting_error = str(result)
-            self.meeting_details.show()
-            if operation == "meeting_devices":
-                notice = "Не удалось получить список звуковых устройств"
-            elif self.meeting_saved is not None:
+            self.error = str(result)
+            self.error_button.show()
+            if self.meeting_saved is not None:
                 notice = "Аудио сохранено в истории. Не удалось сформировать стенограмму."
             elif self.runtime.has_pending_meeting():
                 notice = "Не удалось обработать запись. Её можно сохранить повторно."
             else:
-                notice = "Не удалось записать встречу"
+                notice = "Не удалось записать встречу. Проверьте устройства в настройках."
         elif event == "cancelled":
             notice = "Аудиозапись сохранена в истории" if self.meeting_saved else "Операция отменена"
-        elif operation == "meeting_devices":
-            self.fill_devices(result)
-            notice = "Готово к записи" if result["microphones"] and result["outputs"] else (
-                "Подключите микрофон и устройство воспроизведения"
-            )
         elif isinstance(result, MeetingResult):
             self.load_history()
-            found = (self.history.transcripts / result.record.transcript_name).is_file()
+            found = result.record.id in self.transcribed
             notice = "Аудиозапись и стенограмма сохранены" if found else "Аудиозапись сохранена. Речь не обнаружена."
             if result.warning:
-                self.meeting_error = result.warning
-                self.meeting_details.show()
+                self.error = result.warning
+                self.error_button.show()
                 notice = "Встреча сохранена частично"
         else:
             notice = "Запись не содержит аудио"
-        if isinstance(result, MeetingResult) and self.pages.currentWidget() is self.meeting_page:
+        if isinstance(result, MeetingResult) and self.pages.currentWidget() is self.upload_page:
             self.open_record(result.record.id)
             self.detail_notice.setText(notice)
         elif (self.meeting_saved is not None and self.selected == self.meeting_saved.id
@@ -975,7 +1024,7 @@ class DictatorWindow(QMainWindow):
             self.display_transcript(self.meeting_saved)
             self.detail_notice.setText(notice)
         self.meeting_saved = None
-        self.meeting_stage.setText(notice)
+        return notice
 
     def show_error(self) -> None:
         dialog = QMessageBox(QMessageBox.Icon.Warning, "Dictator", self.upload_notice.text(), parent=self)
@@ -985,8 +1034,6 @@ class DictatorWindow(QMainWindow):
     def cancel(self) -> None:
         if self.task is not None:
             self.cancel_button.setEnabled(False)
-            if self.operation in MEETING_JOBS:
-                self.meeting_cancel.setEnabled(False)
             self.show_progress("Отмена…", None)
             self.task.cancel()
 
@@ -994,6 +1041,8 @@ class DictatorWindow(QMainWindow):
         if not self.save_note(quiet=True):
             event.ignore()
         elif self.task is None:
+            if self.device_task is not None:
+                self.device_task.cancel()
             if self.search_cancel is not None:
                 self.search_cancel.set()
             event.accept()

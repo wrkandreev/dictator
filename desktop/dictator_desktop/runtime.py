@@ -97,6 +97,18 @@ class Task:
                 except ProcessLookupError:
                     pass
 
+    def set_paused(self, paused: bool) -> bool:
+        with self.lock:
+            process = self.process
+            if process is None or process.stdin is None or process.poll() is not None:
+                return False
+            try:
+                process.stdin.write("P" if paused else "R")
+                process.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
     def run(
         self, args: list[str], env: dict[str, str], on_line: Callable[[str], None] | None = None,
         *, stop: threading.Event | None = None,
