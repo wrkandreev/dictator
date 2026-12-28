@@ -2,9 +2,12 @@ import ctypes
 import hashlib
 import json
 import os
+import platform
 import shutil
+import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import urllib.request
@@ -12,18 +15,30 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
-from dictator_windows.history import History, Recording
+from dictator_desktop.history import History, Recording
 
 
 Progress = Callable[[str, float | None], None]
-UV_URL = "https://github.com/astral-sh/uv/releases/download/0.8.22/uv-x86_64-pc-windows-msvc.zip"
-UV_SHA256 = "5049375aa2a5162f132b2c1cb992e25d42d47d934cab8c174dbe6f60973dcc12"
-FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
-FFMPEG_SHA256 = "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba"
+UV_RELEASE = "https://github.com/astral-sh/uv/releases/download/0.8.22"
+UV_ASSETS = {
+    ("win32", "x86_64"): (
+        "uv-x86_64-pc-windows-msvc.zip",
+        "5049375aa2a5162f132b2c1cb992e25d42d47d934cab8c174dbe6f60973dcc12",
+    ),
+    ("darwin", "arm64"): (
+        "uv-aarch64-apple-darwin.tar.gz",
+        "3f61099e261e449527141dbf125629fab33ad696468c8c90cebbac40185a306c",
+    ),
+    ("linux", "x86_64"): (
+        "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf",
+    ),
+}
 PYTHON_VERSION = "3.12"
 REQUIREMENTS = (
     "onnx-asr[cpu]==0.13.0",
     "onnxruntime==1.24.3",
+    "imageio-ffmpeg==0.8.2",
     "msvc-runtime==14.51.36231; sys_platform == 'win32'",
 )
 GIGAAM_URL = "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2"
@@ -127,12 +142,18 @@ class Runtime:
         self.setup_error = self.tools / "setup-error.txt"
         self.worker = Path(__file__).with_name("recognizer.py")
         self.python = self.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        self.ffmpeg = self.tools / "ffmpeg.exe" if os.name == "nt" else Path(shutil.which("ffmpeg") or "ffmpeg")
-        self.uv = self.tools / "uv.exe" if os.name == "nt" else Path(shutil.which("uv") or "uv")
+        self.ffmpeg: Path | None = None
+        self.uv = self.tools / ("uv.exe" if os.name == "nt" else "uv")
         self.env = {
             key: value for key, value in os.environ.items()
-            if key not in {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"} and not key.startswith("UV_")
+            if key not in {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "IMAGEIO_FFMPEG_EXE"}
+            and not key.startswith("UV_")
         }
+        if sys.platform == "linux" and getattr(sys, "frozen", False):
+            original = self.env.pop("LD_LIBRARY_PATH_ORIG", None)
+            self.env.pop("LD_LIBRARY_PATH", None)
+            if original is not None:
+                self.env["LD_LIBRARY_PATH"] = original
         self.env.update({
             "PYTHONUTF8": "1",
             "UV_CACHE_DIR": str(self.tools / "uv-cache"),
@@ -142,37 +163,45 @@ class Runtime:
     def prepare(self, task: Task, progress: Progress) -> None:
         self.tools.mkdir(parents=True, exist_ok=True)
         self.setup_error.unlink(missing_ok=True)
-        if os.name == "nt":
-            self.install_executable(self.uv, UV_URL, UV_SHA256, "uv", task, progress)
-            self.install_executable(self.ffmpeg, FFMPEG_URL, FFMPEG_SHA256, "FFmpeg", task, progress)
-
         manifest = {
             "python": PYTHON_VERSION,
             "packages": list(REQUIREMENTS),
             "models": [GIGAAM_URL, SILERO_URL],
         }
-        if self.marker.is_file():
-            try:
-                current = json.loads(self.marker.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                current = None
-        else:
-            current = None
+        try:
+            current = json.loads(self.marker.read_text(encoding="utf-8"))
+            needs_packages = current["manifest"] != manifest or not self.python.is_file()
+            ffmpeg = self.venv / current["ffmpeg"]
+        except (OSError, ValueError, TypeError, KeyError):
+            needs_packages = True
+            ffmpeg = None
         model_paths = [self.models / model / name for model, (_, names) in MODEL_FILES.items() for name in names]
-        if current == manifest and self.python.is_file() and all(path.is_file() for path in model_paths):
+        if not needs_packages and ffmpeg is not None and ffmpeg.is_file() and all(path.is_file() for path in model_paths):
+            self.ffmpeg = ffmpeg
             return
 
-        if current != manifest or not self.python.is_file():
+        if needs_packages or ffmpeg is None or not ffmpeg.is_file():
+            self.install_uv(task, progress)
             progress("Подготовка Python", None)
             task.run([
                 str(self.uv), "--no-config", "venv", "--allow-existing", "--managed-python",
                 "--python", PYTHON_VERSION, str(self.venv),
             ], self.env)
-            progress("Установка библиотек распознавания", None)
+            progress("Установка FFmpeg и библиотек распознавания", None)
             task.run([
-                str(self.uv), "--no-config", "pip", "install", "--only-binary", ":all:",
+                str(self.uv), "--no-config", "pip", "install", "--reinstall-package", "imageio-ffmpeg",
+                "--only-binary", ":all:",
                 "--python", str(self.python), *REQUIREMENTS,
             ], self.env)
+
+        found = []
+        task.run([str(self.python), "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"],
+                 self.env, found.append)
+        if len(found) != 1:
+            raise RuntimeError("Не удалось найти установленный FFmpeg.")
+        ffmpeg = Path(found[0].strip())
+        if not ffmpeg.is_relative_to(self.venv) or not ffmpeg.is_file():
+            raise RuntimeError("Не удалось подготовить локальный FFmpeg.")
 
         for model, (base_url, filenames) in MODEL_FILES.items():
             for name in filenames:
@@ -184,24 +213,39 @@ class Runtime:
         progress("Проверка моделей", None)
         task.run([str(self.python), str(self.worker), str(self.models)], self.env)
         staged = self.marker.with_suffix(".tmp")
-        staged.write_text(json.dumps(manifest), encoding="utf-8")
+        staged.write_text(json.dumps({"manifest": manifest, "ffmpeg": str(ffmpeg.relative_to(self.venv))}),
+                          encoding="utf-8")
         staged.replace(self.marker)
+        self.ffmpeg = ffmpeg
 
-    def install_executable(
-        self, destination: Path, url: str, digest: str, name: str, task: Task, progress: Progress
-    ) -> None:
-        if destination.is_file():
+    def install_uv(self, task: Task, progress: Progress) -> None:
+        if self.uv.is_file():
             return
+        machine = platform.machine().lower()
+        machine = "x86_64" if machine == "amd64" else machine
+        asset = UV_ASSETS.get((sys.platform, machine))
+        if not asset:
+            raise RuntimeError("Для этой операционной системы или архитектуры нет сборки Dictator.")
+        filename, digest = asset
         with tempfile.TemporaryDirectory(dir=self.tools) as directory:
-            archive = Path(directory) / "download.zip"
-            self.download(url, archive, f"Загрузка {name}", task, progress, digest)
-            with zipfile.ZipFile(archive) as package:
-                executable, = (entry for entry in package.namelist() if Path(entry).name == destination.name)
-                temporary = Path(directory) / destination.name
-                with package.open(executable) as source, temporary.open("wb") as target:
-                    shutil.copyfileobj(source, target)
-                task.check()
-                temporary.replace(destination)
+            archive = Path(directory) / filename
+            temporary = Path(directory) / self.uv.name
+            self.download(f"{UV_RELEASE}/{filename}", archive, "Загрузка среды установки", task, progress, digest)
+            with temporary.open("wb") as target:
+                if archive.suffix == ".zip":
+                    with zipfile.ZipFile(archive) as package:
+                        executable, = (name for name in package.namelist() if Path(name).name == self.uv.name)
+                        with package.open(executable) as source:
+                            shutil.copyfileobj(source, target)
+                else:
+                    with tarfile.open(archive, "r:gz") as package:
+                        executable, = (entry for entry in package if entry.isfile() and Path(entry.name).name == "uv")
+                        with package.extractfile(executable) as source:
+                            shutil.copyfileobj(source, target)
+            if os.name != "nt":
+                temporary.chmod(0o755)
+            task.check()
+            temporary.replace(self.uv)
 
     @staticmethod
     def download(
@@ -212,8 +256,13 @@ class Runtime:
         progress(label, None)
         temporary = destination.with_suffix(destination.suffix + ".part")
         checksum = hashlib.sha256()
+        context = ssl.create_default_context()
+        if getattr(sys, "frozen", False):
+            import certifi
+
+            context.load_verify_locations(cafile=certifi.where())
         try:
-            with urllib.request.urlopen(url, timeout=30) as response, temporary.open("wb") as output:
+            with urllib.request.urlopen(url, timeout=30, context=context) as response, temporary.open("wb") as output:
                 size = int(response.headers.get("Content-Length", 0))
                 written = 0
                 while block := response.read(1024 * 1024):
@@ -233,6 +282,8 @@ class Runtime:
             temporary.unlink(missing_ok=True)
 
     def transcribe(self, source: Path, history: History, task: Task, progress: Progress) -> Recording | None:
+        if self.ffmpeg is None:
+            raise RuntimeError("Сначала подготовьте приложение.")
         source = source.resolve(strict=True)
         if not source.is_file():
             raise ValueError("Выберите видеофайл.")

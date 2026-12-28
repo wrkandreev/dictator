@@ -1,0 +1,77 @@
+"""Verify first launch and the installed video transcription pipeline."""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from dictator_desktop.history import History
+from dictator_desktop.runtime import Runtime, Task
+
+
+EXAMPLE = "https://huggingface.co/csukuangfj/tmp-files/resolve/main/GigaAM/example.wav"
+
+
+def progress(label: str, amount: float | None) -> None:
+    if amount is None:
+        print(label, flush=True)
+
+
+def wait_for_setup(executable: Path, runtime: Runtime) -> None:
+    env = dict(os.environ, DICTATOR_DATA_DIR=str(runtime.data_dir))
+    with tempfile.TemporaryFile() as logs:
+        process = subprocess.Popen([str(executable)], env=env, stdout=logs, stderr=logs)
+        try:
+            deadline = time.monotonic() + 8 * 60
+            while not runtime.marker.is_file():
+                if runtime.setup_error.is_file():
+                    raise RuntimeError(runtime.setup_error.read_text(encoding="utf-8"))
+                if process.poll() is not None:
+                    raise RuntimeError("Dictator exited before first-run setup completed.")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("First-run setup timed out.")
+                time.sleep(1)
+        except Exception:
+            logs.seek(0)
+            print(logs.read().decode("utf-8", errors="replace"), file=sys.stderr)
+            raise
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def main(executable: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        data_dir = Path(directory)
+        runtime = Runtime(data_dir)
+        wait_for_setup(executable.resolve(strict=True), runtime)
+        history = History(data_dir)
+        task = Task()
+        runtime.prepare(task, progress)
+
+        sample = data_dir / "speech.wav"
+        video = data_dir / "Проверка с пробелами.mp4"
+        runtime.download(EXAMPLE, sample, "Downloading the speech example", task, progress)
+        task.run([
+            str(runtime.ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+            "-i", "color=s=128x72:r=5", "-i", str(sample), "-shortest",
+            "-c:v", "mpeg4", "-c:a", "aac", str(video),
+        ], runtime.env)
+        record = runtime.transcribe(video, history, task, progress)
+        assert record is not None, "Russian speech was not detected"
+        transcript = (history.transcripts / record.transcript_name).read_text(encoding="utf-8-sig")
+        assert re.search(r"^\[\d+:\d\d:\d\d – \d+:\d\d:\d\d\] .*?[а-яё]", transcript, re.I | re.M)
+        history.save_note(record.id, "Проверка истории")
+        assert any(item.id == record.id and item.note == "Проверка истории" for item in History(data_dir).list())
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

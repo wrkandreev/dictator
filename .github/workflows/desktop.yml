@@ -1,0 +1,63 @@
+name: Dictator desktop
+
+on:
+  push:
+    branches: [main, windows-video]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    timeout-minutes: 18
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows-x64
+            runner: windows-2022
+            executable: desktop/dist/Dictator/Dictator.exe
+            artifact: desktop/dist/Dictator/
+          - name: macOS-arm64
+            runner: macos-15
+            executable: desktop/dist/Dictator.app/Contents/MacOS/Dictator
+            artifact: desktop/dist/Dictator-macOS-arm64.zip
+          - name: Linux-x64
+            runner: ubuntu-22.04
+            executable: desktop/dist/Dictator/Dictator
+            artifact: desktop/dist/Dictator-Linux-x64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux desktop libraries for the smoke test
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libegl1 libxcb-cursor0 libxkbcommon-x11-0
+      - name: Build Dictator
+        run: python desktop/build.py
+      - name: Verify native startup and video transcription
+        if: runner.os != 'Linux'
+        run: python -X utf8 desktop/verify.py "${{ matrix.executable }}"
+      - name: Verify Linux startup and video transcription
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -X utf8 desktop/verify.py "${{ matrix.executable }}"
+      - name: Archive the macOS app bundle
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc --keepParent desktop/dist/Dictator.app "${{ matrix.artifact }}"
+      - name: Archive the Linux application with executable permissions
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.artifact }}" -C desktop/dist Dictator
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dictator-${{ matrix.name }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error

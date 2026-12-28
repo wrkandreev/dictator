@@ -1,0 +1,567 @@
+import os
+import queue
+import sqlite3
+import sys
+import threading
+from datetime import datetime
+from html import escape
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
+    QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+)
+
+from dictator_desktop.history import History, Recording
+from dictator_desktop.runtime import Cancelled, Runtime, Task
+from dictator_desktop.ui import ACCENT, INK, MUTED, STYLE, DropArea, HistoryRow, icon
+
+
+CENTER = Qt.AlignmentFlag.AlignHCenter
+LEFT = Qt.AlignmentFlag.AlignLeft
+
+
+def label(text: str = "", style: str = "", muted: bool = False) -> QLabel:
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setObjectName(style)
+    widget.setProperty("muted", muted)
+    return widget
+
+
+def button(text: str, action, style: str = "", glyph: str | None = None) -> QPushButton:
+    widget = QPushButton(text)
+    widget.setObjectName(style)
+    widget.clicked.connect(action)
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    if glyph:
+        widget.setIcon(icon(glyph, "#e0ece4" if style == "nav" else ACCENT))
+        widget.setIconSize(QSize(17, 17))
+    return widget
+
+
+def column(widget: QWidget, margins: tuple[int, int, int, int], spacing: int) -> QVBoxLayout:
+    layout = QVBoxLayout(widget)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return layout
+
+
+def format_date(record: Recording) -> str:
+    return datetime.fromisoformat(record.created_at).astimezone().strftime("%d.%m.%Y  ·  %H:%M")
+
+
+def transcript_html(text: str) -> str:
+    parts = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        prefix, separator, body = line.partition("] ")
+        if separator and prefix.startswith("["):
+            timestamp = escape(prefix[1:])
+            paragraph = (
+                f'<span style="font-family: Consolas; color: {ACCENT}; font-size: 13px">'
+                f'{timestamp}</span>&nbsp;&nbsp; {escape(body)}'
+            )
+        else:
+            paragraph = escape(line)
+        parts.append(f'<p style="margin-top: 0; margin-bottom: 16px; line-height: 145%">{paragraph}</p>')
+    return f'<body style="color: {INK}; font-family: Segoe UI; font-size: 15px">{"".join(parts)}</body>'
+
+
+class DictatorWindow(QMainWindow):
+    def __init__(self, data_dir: Path):
+        super().__init__()
+        self.history = History(data_dir)
+        self.runtime = Runtime(data_dir)
+        self.events = queue.Queue()
+        self.task: Task | None = None
+        self.ready = False
+        self.closing = False
+        self.error = ""
+        self.records: dict[str, Recording] = {}
+        self.selected: str | None = None
+
+        self.setWindowTitle("Dictator")
+        self.setWindowIcon(icon("brand"))
+        self.resize(1152, 754)
+        self.setMinimumSize(840, 590)
+        font = QFont("Segoe UI")
+        font.setPixelSize(14)
+        self.setFont(font)
+        self.setStyleSheet(STYLE)
+        self.build()
+        self.load_history()
+        self.navigate(self.upload_page)
+
+        self.shortcut_open = QShortcut(QKeySequence.StandardKey.Open, self)
+        self.shortcut_open.activated.connect(self.choose_file)
+        self.shortcut_save = QShortcut(QKeySequence.StandardKey.Save, self)
+        self.shortcut_save.activated.connect(self.save_note)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(60)
+        QTimer.singleShot(0, self.prepare)
+
+    def build(self) -> None:
+        shell = QWidget()
+        row = QHBoxLayout(shell)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addWidget(self.build_rail())
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("pages")
+        self.upload_page = self.build_upload()
+        self.history_page = self.build_history()
+        self.detail_page = self.build_detail()
+        for page in (self.upload_page, self.history_page, self.detail_page):
+            self.pages.addWidget(page)
+        row.addWidget(self.pages, 1)
+        self.setCentralWidget(shell)
+
+    def build_rail(self) -> QFrame:
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(204)
+        layout = column(rail, (16, 25, 16, 19), 8)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(7, 0, 0, 0)
+        brand.setSpacing(10)
+        mark = QFrame()
+        mark.setObjectName("brandMark")
+        mark.setFixedSize(34, 34)
+        mark_layout = column(mark, (0, 0, 0, 0), 0)
+        logo = label()
+        logo.setPixmap(icon("brand", "#eef9f0").pixmap(19))
+        mark_layout.addWidget(logo, 0, Qt.AlignmentFlag.AlignCenter)
+        brand.addWidget(mark)
+        brand.addWidget(label("Dictator", "brand"), 1)
+        layout.addLayout(brand)
+        layout.addSpacing(23)
+
+        self.nav_upload = button("Новая запись", lambda: self.navigate(self.upload_page), "nav", "add")
+        self.nav_history = button("История", lambda: self.navigate(self.history_page), "nav", "history")
+        for item in (self.nav_upload, self.nav_history):
+            item.setCheckable(True)
+            layout.addWidget(item)
+        layout.addStretch()
+        self.rail_activity = label(style="railActivity")
+        self.rail_activity.setWordWrap(True)
+        self.rail_activity.hide()
+        layout.addWidget(self.rail_activity)
+        rule = QFrame()
+        rule.setObjectName("railRule")
+        rule.setFixedHeight(1)
+        layout.addWidget(rule)
+        layout.addWidget(button("Папка стенограмм", self.open_folder, "nav", "folder"))
+        return rail
+
+    def build_upload(self) -> QWidget:
+        page = QWidget()
+        layout = column(page, (38, 34, 38, 24), 19)
+        layout.addWidget(label("Новая стенограмма", "pageTitle"))
+        self.drop = DropArea()
+        self.drop.file_dropped.connect(lambda path: self.start_video(Path(path)))
+        self.drop.setMinimumHeight(340)
+        card = column(self.drop, (28, 20, 28, 20), 0)
+        self.upload_states = QStackedWidget()
+        card.addWidget(self.upload_states)
+        layout.addWidget(self.drop, 1)
+
+        idle = QWidget()
+        idle_layout = column(idle, (0, 0, 0, 0), 0)
+        idle_layout.addStretch()
+        mark = QFrame()
+        mark.setObjectName("uploadMark")
+        mark.setFixedSize(56, 56)
+        mark_layout = column(mark, (0, 0, 0, 0), 0)
+        glyph = label()
+        glyph.setPixmap(icon("upload").pixmap(27))
+        mark_layout.addWidget(glyph, 0, Qt.AlignmentFlag.AlignCenter)
+        idle_layout.addWidget(mark, 0, CENTER)
+        idle_layout.addSpacing(16)
+        idle_layout.addWidget(label("Перетащите видео сюда", "cardTitle"), 0, CENTER)
+        idle_layout.addSpacing(6)
+        idle_layout.addWidget(label("MP4, MOV, MKV, AVI, WebM", "small", True), 0, CENTER)
+        idle_layout.addSpacing(23)
+        self.choose_button = button("Выбрать видео", self.choose_file, "primary")
+        self.choose_button.setMinimumWidth(146)
+        self.choose_button.setEnabled(False)
+        idle_layout.addWidget(self.choose_button, 0, CENTER)
+        idle_layout.addStretch()
+        self.upload_states.addWidget(idle)
+
+        busy = QWidget()
+        busy_layout = column(busy, (0, 0, 0, 0), 0)
+        busy_layout.addStretch()
+        self.job_title = label("Подготовка приложения", "cardTitle")
+        busy_layout.addWidget(self.job_title, 0, CENTER)
+        self.job_filename = label(muted=True)
+        self.job_filename.setWordWrap(True)
+        self.job_filename.setAlignment(CENTER)
+        self.job_filename.setMaximumWidth(420)
+        busy_layout.addSpacing(6)
+        busy_layout.addWidget(self.job_filename, 0, CENTER)
+        busy_layout.addSpacing(26)
+        meter = QWidget()
+        meter.setMaximumWidth(400)
+        meter_layout = column(meter, (0, 0, 0, 0), 9)
+        meter_labels = QHBoxLayout()
+        self.job_stage = label(muted=True)
+        self.job_stage.setWordWrap(True)
+        meter_labels.addWidget(self.job_stage, 1)
+        self.job_percent = label(style="percent")
+        meter_labels.addWidget(self.job_percent)
+        meter_layout.addLayout(meter_labels)
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(6)
+        self.progress.setTextVisible(False)
+        meter_layout.addWidget(self.progress)
+        busy_layout.addWidget(meter, 0, Qt.AlignmentFlag.AlignHCenter)
+        meter.setMinimumWidth(330)
+        busy_layout.addSpacing(24)
+        self.cancel_button = button("Отменить", self.cancel)
+        busy_layout.addWidget(self.cancel_button, 0, CENTER)
+        busy_layout.addStretch()
+        self.upload_states.addWidget(busy)
+
+        footer = QHBoxLayout()
+        self.upload_notice = label("Распознавание выполняется на этом компьютере.", "small", True)
+        self.upload_notice.setWordWrap(True)
+        footer.addWidget(self.upload_notice, 1)
+        self.error_button = button("Подробнее", self.show_error)
+        self.retry_button = button("Повторить подготовку", self.prepare)
+        for control in (self.error_button, self.retry_button):
+            footer.addWidget(control)
+            control.hide()
+        layout.addLayout(footer)
+        return page
+
+    def build_history(self) -> QWidget:
+        page = QWidget()
+        layout = column(page, (38, 34, 38, 24), 19)
+        layout.addWidget(label("История", "pageTitle"))
+        card = QFrame()
+        card.setObjectName("surface")
+        card_layout = column(card, (7, 7, 7, 7), 0)
+        self.history_states = QStackedWidget()
+        card_layout.addWidget(self.history_states)
+        layout.addWidget(card, 1)
+
+        self.list = QListWidget()
+        self.list.setMouseTracking(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setItemDelegate(HistoryRow(self.list))
+        self.list.itemClicked.connect(self.activate_record)
+        self.list.itemActivated.connect(self.activate_record)
+        self.history_states.addWidget(self.list)
+
+        empty = QWidget()
+        empty_layout = column(empty, (0, 0, 0, 0), 12)
+        empty_layout.addStretch()
+        empty_layout.addWidget(label("Записей пока нет", "cardTitle"), 0, CENTER)
+        empty_layout.addWidget(button("Добавить видео", lambda: self.navigate(self.upload_page), "primary"), 0, CENTER)
+        empty_layout.addStretch()
+        self.history_states.addWidget(empty)
+        return page
+
+    def build_detail(self) -> QWidget:
+        page = QWidget()
+        layout = column(page, (38, 22, 38, 24), 15)
+        layout.addWidget(button("К истории", lambda: self.navigate(self.history_page), "back", "back"), 0, LEFT)
+        head = QHBoxLayout()
+        head.setSpacing(18)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(5)
+        self.record_title = label(style="pageTitle")
+        self.record_title.setWordWrap(True)
+        self.record_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title_box.addWidget(self.record_title)
+        self.record_date = label(style="small", muted=True)
+        title_box.addWidget(self.record_date)
+        head.addLayout(title_box, 1)
+        self.copy_button = button("Скопировать путь к TXT", self.copy_path, glyph="copy")
+        head.addWidget(self.copy_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(head)
+
+        panels = QHBoxLayout()
+        panels.setSpacing(16)
+        reader = QFrame()
+        reader.setObjectName("surface")
+        reader_layout = column(reader, (21, 17, 15, 16), 13)
+        reader_layout.addWidget(label("Стенограмма", "sectionTitle"))
+        self.transcript = QTextBrowser()
+        self.transcript.setAccessibleName("Текст стенограммы")
+        self.transcript.document().setDocumentMargin(0)
+        reader_layout.addWidget(self.transcript, 1)
+        panels.addWidget(reader, 7)
+
+        notes = QFrame()
+        notes.setObjectName("surface")
+        notes.setMinimumWidth(205)
+        notes.setMaximumWidth(310)
+        notes_layout = column(notes, (16, 17, 16, 16), 12)
+        notes_layout.addWidget(label("Личная заметка", "sectionTitle"))
+        self.note = QPlainTextEdit()
+        self.note.setAccessibleName("Личная заметка")
+        self.note.setPlaceholderText("О чём эта запись?")
+        self.note.textChanged.connect(self.note_changed)
+        notes_layout.addWidget(self.note, 1)
+        self.save_button = button("Сохранить заметку", self.save_note)
+        notes_layout.addWidget(self.save_button, 0, LEFT)
+        panels.addWidget(notes, 3)
+        layout.addLayout(panels, 1)
+        self.detail_notice = label(style="small", muted=True)
+        self.detail_notice.setMinimumHeight(17)
+        layout.addWidget(self.detail_notice)
+        return page
+
+    def navigate(self, page: QWidget) -> bool:
+        if page is not self.detail_page and self.pages.currentWidget() is self.detail_page:
+            if not self.save_note(quiet=True):
+                return False
+        self.pages.setCurrentWidget(page)
+        self.nav_upload.setChecked(page is self.upload_page)
+        self.nav_history.setChecked(page is not self.upload_page)
+        self.rail_activity.setVisible(self.task is not None and page is not self.upload_page)
+        return True
+
+    def load_history(self) -> None:
+        self.records = {record.id: record for record in self.history.list()}
+        self.list.clear()
+        for record in self.records.values():
+            item = QListWidgetItem(record.source_name)
+            item.setData(Qt.ItemDataRole.UserRole, record.id)
+            item.setData(Qt.ItemDataRole.UserRole + 1, (" ".join(record.note.split()), format_date(record)))
+            item.setToolTip(escape(record.source_name))
+            self.list.addItem(item)
+        self.history_states.setCurrentIndex(0 if self.records else 1)
+
+    def activate_record(self, item: QListWidgetItem) -> None:
+        self.open_record(item.data(Qt.ItemDataRole.UserRole))
+
+    def open_record(self, identifier: str) -> None:
+        if self.pages.currentWidget() is self.detail_page:
+            if self.selected == identifier or not self.save_note(quiet=True):
+                return
+        record = self.records[identifier]
+        self.selected = record.id
+        self.record_title.setText(record.source_name)
+        self.record_date.setText(format_date(record))
+        self.detail_notice.clear()
+        path = self.history.transcripts / record.transcript_name
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            self.transcript.setHtml(transcript_html(text))
+            self.copy_button.setEnabled(True)
+        except (OSError, UnicodeError):
+            self.transcript.setPlainText("Не удалось открыть TXT. Проверьте папку стенограмм.")
+            self.copy_button.setEnabled(False)
+        self.note.setPlainText(record.note)
+        self.note_changed()
+        self.navigate(self.detail_page)
+
+    def note_changed(self) -> None:
+        if self.selected is not None:
+            self.save_button.setEnabled(self.note.toPlainText() != self.records[self.selected].note)
+
+    def save_note(self, quiet: bool = False) -> bool:
+        if self.selected is None or self.pages.currentWidget() is not self.detail_page:
+            return True
+        record = self.records[self.selected]
+        note = self.note.toPlainText()
+        if note == record.note:
+            return True
+        try:
+            self.history.save_note(record.id, note)
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, "Не удалось сохранить заметку", str(error))
+            return False
+        self.load_history()
+        self.note_changed()
+        if not quiet:
+            self.detail_notice.setText("Заметка сохранена")
+        return True
+
+    def copy_path(self) -> None:
+        if self.selected is None:
+            return
+        path = self.history.transcripts / self.records[self.selected].transcript_name
+        if not path.is_file():
+            QMessageBox.warning(self, "Файл не найден", str(path))
+            return
+        QApplication.clipboard().setText(str(path))
+        self.detail_notice.setText("Путь к TXT скопирован")
+
+    def open_folder(self) -> None:
+        try:
+            self.history.transcripts.mkdir(exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.history.transcripts))):
+                raise OSError("Не удалось открыть папку в Проводнике.")
+        except OSError as error:
+            QMessageBox.warning(self, "Папка стенограмм", str(error))
+
+    def choose_file(self) -> None:
+        if not self.ready or self.task is not None:
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Выберите видео", "",
+            "Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.wmv *.mpeg *.mpg *.ts *.m2ts *.3gp *.flv);;Все файлы (*)",
+        )
+        if filename:
+            self.start_video(Path(filename))
+
+    def start_video(self, path: Path) -> bool:
+        if not self.ready or self.task is not None:
+            return False
+        if not path.is_file():
+            QMessageBox.warning(self, "Выбор видео", "Выберите видеофайл.")
+            return False
+        if not self.navigate(self.upload_page):
+            return False
+        self.start("video", lambda task, progress: self.runtime.transcribe(path, self.history, task, progress), path.name)
+        return True
+
+    def prepare(self) -> None:
+        if self.task is None:
+            self.start("prepare", self.runtime.prepare)
+
+    def start(self, operation, work, filename: str = "") -> None:
+        task = self.task = Task()
+        self.choose_button.setEnabled(False)
+        self.drop.setAcceptDrops(False)
+        self.cancel_button.setEnabled(True)
+        self.error_button.hide()
+        self.retry_button.hide()
+        self.upload_notice.clear()
+        heading = "Подготовка приложения" if operation == "prepare" else "Расшифровка видео"
+        self.job_title.setText(heading)
+        self.job_filename.setText(filename)
+        self.job_filename.setVisible(bool(filename))
+        self.rail_activity.setText(heading)
+        self.rail_activity.setVisible(self.pages.currentWidget() is not self.upload_page)
+        self.upload_states.setCurrentIndex(1)
+        self.show_progress("Инициализация" if operation == "prepare" else "Открытие видео", None)
+
+        def progress(stage: str, amount: float | None) -> None:
+            self.events.put(("progress", stage, amount))
+
+        def run() -> None:
+            try:
+                result = work(task, progress)
+            except Cancelled:
+                self.events.put(("cancelled", operation))
+            except Exception as error:
+                if operation == "prepare":
+                    try:
+                        self.runtime.setup_error.write_text(str(error), encoding="utf-8")
+                    except OSError:
+                        pass
+                self.events.put(("error", operation, str(error)))
+            else:
+                self.events.put(("done", operation, result))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def show_progress(self, stage: str, amount: float | None) -> None:
+        self.job_stage.setText(stage)
+        if amount is None:
+            self.job_percent.clear()
+            self.progress.setRange(0, 0)
+        else:
+            percent = max(0, min(100, int(amount)))
+            self.job_percent.setText(f"{percent}%")
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+
+    def poll(self) -> None:
+        while True:
+            try:
+                event, *data = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "progress":
+                if self.task is not None and not self.task.cancelled.is_set():
+                    self.show_progress(*data)
+                continue
+            if self.closing:
+                self.task = None
+                self.close()
+                return
+            self.finish(event, *data)
+
+    def finish(self, event: str, operation: str, result: Recording | str | None = None) -> None:
+        self.task = None
+        self.rail_activity.hide()
+        self.upload_states.setCurrentIndex(0)
+        if event == "error":
+            self.error = str(result)
+            self.error_button.show()
+            notice = "Не удалось подготовить приложение" if operation == "prepare" else "Не удалось обработать видео"
+        elif event == "cancelled":
+            notice = "Операция отменена"
+        elif operation == "prepare":
+            self.ready = True
+            notice = "Распознавание выполняется на этом компьютере."
+        elif isinstance(result, Recording):
+            self.load_history()
+            notice = "Стенограмма сохранена"
+            if self.pages.currentWidget() is self.upload_page:
+                self.open_record(result.id)
+        else:
+            notice = "Речь в видео не обнаружена"
+        self.upload_notice.setText(notice)
+        self.choose_button.setEnabled(self.ready)
+        self.drop.setAcceptDrops(self.ready)
+        self.retry_button.setVisible(not self.ready)
+
+    def show_error(self) -> None:
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Dictator", self.upload_notice.text(), parent=self)
+        dialog.setDetailedText(self.error[-3000:])
+        dialog.exec()
+
+    def cancel(self) -> None:
+        if self.task is not None:
+            self.cancel_button.setEnabled(False)
+            self.job_stage.setText("Отмена…")
+            self.task.cancel()
+
+    def closeEvent(self, event):
+        if not self.save_note(quiet=True):
+            event.ignore()
+        elif self.task is None:
+            event.accept()
+        else:
+            event.ignore()
+            if not self.closing and QMessageBox.question(
+                self, "Выход", "Прервать текущую операцию и закрыть Dictator?",
+            ) == QMessageBox.StandardButton.Yes:
+                self.closing = True
+                self.cancel()
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Dictator")
+    app.setStyle("Fusion")
+    default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+    data_dir = Path(os.environ.get("DICTATOR_DATA_DIR") or default_dir)
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(data_dir / "dictator.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            QMessageBox.information(None, "Dictator", "Папка данных уже используется или недоступна.")
+            return
+        try:
+            window = DictatorWindow(data_dir)
+            window.show()
+            app.exec()
+        finally:
+            lock.unlock()
+    except (OSError, sqlite3.Error) as error:
+        QMessageBox.critical(None, "Не удалось запустить Dictator", str(error))
