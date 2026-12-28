@@ -16,7 +16,7 @@ Dictator расшифровывает видео с русской речью н
 
 На экране **Новая запись** выберите видео или перетащите его в окно. После обработки откроется стенограмма. Экран **История** показывает предыдущие записи и заметки. В карточке можно скопировать локальный путь к TXT и сохранить личную заметку. Кнопка **Папка стенограмм** открывает все TXT в файловом менеджере.
 
-В Windows данные находятся в `%LOCALAPPDATA%\Dictator`, в macOS — в `~/Library/Application Support/Dictator`, в Linux — в `~/.local/share/Dictator` или в каталоге `XDG_DATA_HOME`. Стенограммы лежат в подпапке `Transcripts`, история и заметки — в `history.sqlite3`.
+В Windows данные находятся в `%LOCALAPPDATA%\Dictator`, в macOS — в `~/Library/Application Support/Dictator`, в Linux — в `~/.local/share/Dictator` или в `$XDG_DATA_HOME/Dictator`. Стенограммы лежат в подпапке `Transcripts`, история и заметки — в `history.sqlite3`.
 
 ## Сборка
 
