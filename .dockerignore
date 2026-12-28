@@ -1,0 +1,14 @@
+*
+!server/
+!server/**
+server/.env
+server/.venv
+server/*.sqlite3
+server/**/__pycache__
+server/staticfiles
+!desktop/
+!desktop/dictator_desktop/
+!desktop/dictator_desktop/__init__.py
+!desktop/dictator_desktop/glossary.py
+!desktop/dictator_desktop/speakers.py
+!desktop/dictator_desktop/recognizer.py

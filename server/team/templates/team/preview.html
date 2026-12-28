@@ -1,0 +1,51 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<h1>Предпросмотр обновления словаря</h1>
+<p>Исходная версия {{ draft.base_revision }}</p>
+{% if stale %}<p class="errornote">Появилась новая версия. Загрузите файл повторно.</p>{% endif %}
+<dl>
+<dt>Новые · {{ changes.added|length }}</dt><dd>{{ changes.added|join:", " }}</dd>
+<dt>Изменённые · {{ changes.changed|length }}</dt><dd>{{ changes.changed|join:", " }}</dd>
+<dt>Без изменений · {{ changes.unchanged|length }}</dt><dd>{{ changes.unchanged|join:", " }}</dd>
+<dt>Удаляемые · {{ changes.removed|length }}</dt><dd>{{ changes.removed|join:", " }}</dd>
+</dl>
+{% if changes.conflicts %}
+<h2>Конфликты вариантов</h2>
+{% if not stale %}
+<form method="post">
+  {% csrf_token %}
+  {% for conflict in changes.conflicts %}
+  <p><label>{{ conflict.phrase }}
+    <select name="conflict_{{ forloop.counter0 }}" required>
+      <option value="">Выбрать решение</option>
+      {% for term in conflict.terms %}<option value="{{ term }}">Использовать «{{ term }}»</option>{% endfor %}
+      <option value="keep-spoken">Сохранять как прозвучало</option>
+    </select>
+  </label></p>
+  {% endfor %}
+  <button name="resolve" value="1">Применить решения</button>
+</form>
+{% endif %}
+{% endif %}
+{% if changes.source_notes %}
+<details><summary>Примечания к источникам</summary><pre>{{ changes.source_notes }}</pre></details>
+{% endif %}
+<details><summary>Новое содержимое</summary><ul>
+{% for term in draft.snapshot.terms %}
+<li>{{ term.term }}{% if term.variants %} — {{ term.variants|join:", " }}{% endif %}
+{% if term.ambiguous %} · сохранять исходную фразу{% endif %}
+{% if term.exact_only %} · точное совпадение{% endif %}</li>
+{% endfor %}
+</ul></details>
+<form method="post">
+  {% csrf_token %}
+  {% if not stale and not changes.conflicts %}
+  {% if changes.changed or changes.removed %}
+  <p><label><input type="checkbox" name="confirmed" value="1" required> Подтверждаю изменения и удаления</label></p>
+  {% endif %}
+  <input type="submit" value="Опубликовать">
+  {% endif %}
+  <button name="cancel" value="1">Отменить</button>
+</form>
+<p><a href="{% url 'admin:team_glossary_import' %}">Загрузить другой файл</a></p>
+{% endblock %}

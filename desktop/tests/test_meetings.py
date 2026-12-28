@@ -11,11 +11,12 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
 
 from dictator_desktop.app import DictatorWindow
 from dictator_desktop.history import History, flac_duration
 from dictator_desktop.runtime import MeetingResult, Task
+from dictator_desktop.speakers import make_document
 
 
 def save_meeting(history, root):
@@ -74,6 +75,87 @@ class MeetingWindowTests(unittest.TestCase):
         w.poll()
         w.open_record(record.id)
         return record
+
+    def test_saving_voice_from_recording_publishes_without_a_proposal(self):
+        w = self.window
+        record = self.open_processing_meeting()
+        text = {"start": 0, "end": 10_000, "text": "Речь участника", "tokens": []}
+        doc = make_document({"mic": True}, {"mic": [text]}, {}, "mic", None)
+        w.history.publish_speakers(record, doc, None)
+        w.task = None
+        w.display_transcript(record)
+        w.team.identity = {"server": "https://example.test", "user_id": "1", "team_id": "test"}
+        w.team.token = "test"
+        w.team.state = {"voices_mode": "approved"}
+        vector = [1.0, *([0.0] * 191)]
+        intervals = [["mic", 0, 10000]]
+
+        def save_dialog(dialog):
+            dialog.findChild(QLineEdit).setText("Мария")
+            dialog.findChild(QDialogButtonBox).buttons()[0].click()
+            return dialog.result()
+
+        def run_worker(operation, work):
+            w.finish_voice_job("done", operation, work(Task(), lambda *_: None))
+
+        def request(method, endpoint, callback, **kwargs):
+            if method == "GET":
+                self.assertEqual(endpoint, "voices/publishing")
+                callback({"enabled": True, "contacts": [
+                    {"id": "contact", "name": "Мария", "company": "Маяк", "eligible": True},
+                ]})
+                return
+            self.assertEqual(method, "PUT")
+            self.assertEqual(kwargs["data"]["vector"], vector)
+            self.assertEqual(kwargs["data"]["contact_id"], "contact")
+            callback({"id": endpoint.rsplit("/", 1)[-1], "contact_id": "contact"})
+
+        with (patch.object(QDialog, "exec", save_dialog), patch.object(w, "start", side_effect=run_worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=({"mic": vector}, {"mic": intervals})) as embed,
+              patch.object(w.team, "request", side_effect=request) as transport, patch.object(w.team, "check")):
+            w.remember_voice("mic", 0)
+            self.assertEqual(embed.call_args.args[-1], {"mic": intervals})
+            self.assertEqual(transport.call_count, 2)
+        self.assertFalse(w.team.drafts())
+        w.nav_voices.click()
+        self.assertIs(w.pages.currentWidget(), w.voices_page)
+        self.assertEqual(w.saved_voices.item(0, 0).text(), "Мария")
+        self.assertEqual(w.saved_voices.item(0, 3).text(), "Опубликован")
+        w.voice_source.click()
+        self.assertEqual(w.selected, record.id)
+        self.assertEqual(w.voice_filter.currentData(), "mic")
+
+    def test_create_contact_and_company_in_one_form(self):
+        w = self.window
+        w.team.token = "fixture"
+        w.team.cache.put("directory", {"revision": 0, "companies": [], "contacts": [], "profiles": []}, private=True)
+        with patch.object(w.team, "refresh_directory") as refresh:
+            w.nav_directory.click()
+            self.assertIs(w.pages.currentWidget(), w.directory_page)
+
+            def save(dialog):
+                fields = dialog.findChildren(QLineEdit)
+                fields[0].setText("Анна")
+                fields[1].setText("Маяк")
+                dialog.findChild(QDialogButtonBox).buttons()[0].click()
+                return dialog.result()
+
+            def request(method, endpoint, callback, **kwargs):
+                self.assertEqual(method, "PUT")
+                self.assertTrue(endpoint.startswith("directory/contacts/"))
+                self.assertEqual(kwargs["data"], {"name": "Анна", "company_name": "Маяк", "role": ""})
+                company = {"id": "company", "name": "Маяк"}
+                contact = {"id": "contact", "company_id": "company", "name": "Анна", "role": ""}
+                w.team.cache.put("directory", {"revision": 2, "companies": [company], "contacts": [contact],
+                                               "profiles": []}, private=True)
+                callback({"company": company, "contact": contact})
+
+            with patch.object(QDialog, "exec", save), patch.object(w.team, "request", side_effect=request):
+                w.directory_add_contact.click()
+            self.assertEqual(refresh.call_count, 2)
+            w.render_directory()
+            self.assertEqual(w.directory_companies.item(0, 0).text(), "Маяк")
+            self.assertEqual(w.directory_people.item(0, 0).text(), "Анна")
 
     def test_transcript_updates_without_replacing_note(self):
         w = self.window

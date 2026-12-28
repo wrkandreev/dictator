@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
 import re
 import shutil
 import sqlite3
@@ -8,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
+
+from dictator_desktop.speakers import EMBEDDING_VERSION, clean_name, digest, export
 
 
 @dataclass(frozen=True)
@@ -66,7 +73,40 @@ class History:
             columns = {column[1] for column in db.execute("PRAGMA table_info(recordings)")}
             if "audio_name" not in columns:
                 db.execute("ALTER TABLE recordings ADD COLUMN audio_name TEXT NOT NULL DEFAULT ''")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS speaker_transcripts (
+                    recording_id TEXT PRIMARY KEY, document TEXT NOT NULL, checksum TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS speaker_publications (
+                    recording_id TEXT PRIMARY KEY, document TEXT NOT NULL, checksum TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_profiles (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_samples (
+                    id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, recording_id TEXT NOT NULL,
+                    speaker TEXT NOT NULL, version TEXT NOT NULL, vector TEXT NOT NULL, intervals TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS voice_sync (
+                    sample TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT '', contact TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued'
+                )
+            """)
             self._recover_deletes(db)
+            self._recover_publications(db)
+        for temporary in self.transcripts.glob(".speakers-*"):
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def list(self) -> list[Recording]:
         with closing(sqlite3.connect(self.database)) as db:
@@ -76,7 +116,7 @@ class History:
             """)
             return [Recording(*row) for row in rows]
 
-    def save(self, source: Path, draft: Path) -> Recording:
+    def save(self, source: Path, draft: Path, document: dict | None = None) -> Recording:
         now = datetime.now().astimezone()
         identifier = uuid4().hex
         filename = f"{now:%Y-%m-%d_%H-%M-%S}_{source.stem[:64]}_{identifier[:8]}.txt"
@@ -88,12 +128,18 @@ class History:
                     INSERT INTO recordings (id, source_name, created_at, transcript_name, note)
                     VALUES (?, ?, ?, ?, '')
                 """, (identifier, source.name, recording.created_at, filename))
-        except sqlite3.Error:
+                if document is not None:
+                    db.execute("INSERT INTO speaker_transcripts VALUES (?, ?, ?)", (
+                        identifier, json.dumps(dict(document, revision=uuid4().hex), ensure_ascii=False), digest(draft),
+                    ))
+        except (OSError, sqlite3.Error):
             (self.transcripts / filename).unlink(missing_ok=True)
             raise
         return recording
 
-    def save_meeting(self, identifier: str, started_at: datetime, audio: Path) -> Recording:
+    def save_meeting(
+        self, identifier: str, started_at: datetime, audio: Path, tracks: dict[str, Path] | None = None,
+    ) -> Recording:
         stem = f"meeting_{started_at:%Y-%m-%d_%H-%M-%S}_{identifier}"
         record = Recording(
             identifier, f"Встреча {started_at:%d.%m.%Y %H:%M}",
@@ -109,31 +155,239 @@ class History:
             """, (identifier,)).fetchone()
             if prior:
                 return Recording(*prior)
-            moved = not destination.is_file()
-            if moved:
-                audio.replace(destination)
+            moved = []
             try:
+                for source, target in [(audio, destination), *(
+                    (path, self.track_path(record, role)) for role, path in (tracks or {}).items()
+                )]:
+                    if not target.is_file():
+                        source.replace(target)
+                        moved.append((source, target))
                 db.execute("""
                     INSERT INTO recordings (id, source_name, created_at, transcript_name, audio_name)
                     VALUES (?, ?, ?, ?, ?)
                 """, (record.id, record.source_name, record.created_at, record.transcript_name, record.audio_name))
                 db.commit()
-            except sqlite3.Error:
-                if moved:
-                    destination.replace(audio)
+            except (OSError, sqlite3.Error):
+                for source, target in reversed(moved):
+                    target.replace(source)
                 raise
         return record
+
+    def track_path(self, record: Recording, role: str) -> Path:
+        if role not in {"mic", "output"} or not record.audio_name:
+            raise ValueError("Неизвестный источник встречи.")
+        return self.audio / f"{Path(record.audio_name).stem}.{role}.flac"
+
+    def meeting_sources(self, record: Recording) -> dict[str, Path]:
+        if not record.audio_name:
+            return {}
+        tracks = {role: self.track_path(record, role) for role in ("mic", "output")}
+        return ({role: path for role, path in tracks.items() if path.is_file()}
+                or {"mixed": self.audio / record.audio_name})
+
+    def speaker_document(self, identifier: str) -> dict | None:
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute(
+                "SELECT document FROM speaker_transcripts WHERE recording_id = ?", (identifier,),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def publish_speakers(self, record: Recording, document: dict, expected: str | None,
+                         *, overwrite=False, invalidate_samples=False) -> dict:
+        path = self.transcripts / record.transcript_name
+        payload = export(document)
+        if not document["rows"]:
+            raise ValueError("Речь не обнаружена.")
+        checksum = hashlib.sha256(payload).hexdigest()
+        document = dict(document, revision=uuid4().hex)
+        serialized = json.dumps(document, ensure_ascii=False)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._recover_publications(db)
+            self._require_record(db, record)
+            prior = db.execute(
+                "SELECT document, checksum FROM speaker_transcripts WHERE recording_id = ?", (record.id,),
+            ).fetchone()
+            if (json.loads(prior[0])["revision"] if prior else None) != expected:
+                raise ValueError("Стенограмма уже изменилась. Откройте её снова.")
+            previous_checksum = digest(path) if path.is_file() else None
+            if prior and previous_checksum != prior[1] and not overwrite:
+                raise ValueError("TXT изменён вне приложения. Сохраните копию или подтвердите замену.")
+            if overwrite and previous_checksum:
+                backup = path.with_name(f"{path.stem}.copy-{uuid4().hex[:8]}.txt")
+                shutil.copyfile(path, backup)
+            # A journal entry survives a crash between the filesystem and SQLite commits.
+            db.execute("INSERT INTO speaker_publications VALUES (?, ?, ?)", (
+                record.id, json.dumps([serialized, invalidate_samples]), checksum,
+            ))
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            self._require_record(db, record)
+            active = db.execute("SELECT document FROM speaker_publications WHERE recording_id = ?",
+                                (record.id,)).fetchone()
+            if not active or json.loads(active[0])[0] != serialized:
+                raise ValueError("Операция замены уже завершилась. Откройте запись снова.")
+            try:
+                if (digest(path) if path.is_file() else None) != previous_checksum:
+                    raise ValueError("TXT изменился во время сохранения.")
+                with tempfile.NamedTemporaryFile(dir=self.transcripts, prefix=".speakers-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    try:
+                        stream.write(payload)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    except OSError:
+                        stream.close()
+                        temporary.unlink(missing_ok=True)
+                        raise
+                try:
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                db.execute("DELETE FROM speaker_publications WHERE recording_id = ?", (record.id,))
+                db.commit()
+                raise
+            self._recover_publications(db)
+        return document
+
+    def _recover_publications(self, db: sqlite3.Connection) -> None:
+        rows = db.execute("""
+            SELECT p.recording_id, p.document, p.checksum, r.transcript_name
+            FROM speaker_publications p JOIN recordings r ON r.id = p.recording_id
+        """).fetchall()
+        for identifier, pending, checksum, filename in rows:
+            path = self.transcripts / filename
+            if path.is_file() and digest(path) == checksum:
+                serialized, invalidate_samples = json.loads(pending)
+                db.execute("INSERT OR REPLACE INTO speaker_transcripts VALUES (?, ?, ?)",
+                           (identifier, serialized, checksum))
+                if invalidate_samples:
+                    db.execute("DELETE FROM voice_samples WHERE recording_id = ?", (identifier,))
+                    self._drop_empty_profiles(db)
+            db.execute("DELETE FROM speaker_publications WHERE recording_id = ?", (identifier,))
+
+    @staticmethod
+    def _require_record(db: sqlite3.Connection, record: Recording) -> None:
+        if db.execute("SELECT 1 FROM recordings WHERE id = ? AND transcript_name = ?",
+                      (record.id, record.transcript_name)).fetchone() is None:
+            raise ValueError("Запись уже удалена из истории.")
+
+    @staticmethod
+    def _drop_empty_profiles(db: sqlite3.Connection) -> None:
+        db.execute("DELETE FROM voice_profiles WHERE id NOT IN (SELECT profile_id FROM voice_samples)")
+        db.execute("DELETE FROM voice_sync WHERE sample NOT IN (SELECT id FROM voice_samples)")
+
+    def profiles(self, *, compatible_only=True) -> list[dict]:
+        with closing(sqlite3.connect(self.database)) as db:
+            rows = db.execute("""
+                SELECT p.id, p.name, s.id, s.vector, r.source_name
+                FROM voice_profiles p JOIN voice_samples s ON s.profile_id = p.id
+                JOIN recordings r ON r.id = s.recording_id
+                WHERE s.version = ? OR ? ORDER BY p.name, s.rowid DESC
+            """, (EMBEDDING_VERSION, not compatible_only))
+            profiles = {}
+            for identifier, name, sample, vector, source in rows:
+                profile = profiles.setdefault(identifier, dict(id=identifier, name=name, samples=[], vectors=[]))
+                profile["samples"].append((sample, source))
+                profile["vectors"].append(json.loads(vector))
+        return list(profiles.values())
+
+    def relink_video(self, record: Recording, revision: str, video: Path) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_record(db, record)
+            row = db.execute("SELECT document FROM speaker_transcripts WHERE recording_id = ?",
+                             (record.id,)).fetchone()
+            document = json.loads(row[0]) if row else None
+            if not document or document["revision"] != revision:
+                raise ValueError("Стенограмма изменилась во время проверки исходника.")
+            document["video"] = str(video)
+            db.execute("UPDATE speaker_transcripts SET document = ? WHERE recording_id = ?",
+                       (json.dumps(document, ensure_ascii=False), record.id))
+
+    def has_samples(self, identifier: str) -> bool:
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute("SELECT 1 FROM voice_samples WHERE recording_id = ?", (identifier,)).fetchone() is not None
+
+    def save_sample(self, record: Recording, revision: str, speaker: str, profile: str | None,
+                    name: str, vector: list, intervals: list, *, sync_scope: str | None = None) -> str:
+        sample = uuid4().hex
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_record(db, record)
+            document = db.execute("SELECT document FROM speaker_transcripts WHERE recording_id = ?",
+                                  (record.id,)).fetchone()
+            if not document or json.loads(document[0])["revision"] != revision:
+                raise ValueError("Разметка уже изменилась.")
+            if profile is None:
+                profile = uuid4().hex
+                db.execute("INSERT INTO voice_profiles VALUES (?, ?)", (profile, name))
+            elif not db.execute("SELECT 1 FROM voice_profiles WHERE id = ?", (profile,)).fetchone():
+                raise ValueError("Профиль больше не существует.")
+            db.execute("DELETE FROM voice_samples WHERE profile_id = ? AND recording_id = ? AND speaker = ?",
+                       (profile, record.id, speaker))
+            db.execute("INSERT INTO voice_samples VALUES (?, ?, ?, ?, ?, ?, ?)", (
+                sample, profile, record.id, speaker, EMBEDDING_VERSION,
+                json.dumps(vector), json.dumps(intervals),
+            ))
+            self._drop_empty_profiles(db)
+            if sync_scope is not None:
+                db.execute("INSERT INTO voice_sync (sample, scope) VALUES (?, ?)", (sample, sync_scope))
+        return sample
+
+    def voice_sync_states(self) -> dict:
+        with closing(sqlite3.connect(self.database)) as db:
+            rows = db.execute("SELECT sample, scope, contact, status FROM voice_sync").fetchall()
+        return {sample: dict(scope=scope, contact=contact, status=status) for sample, scope, contact, status in rows}
+
+    def queue_voice_sync(self, sample: str, scope: str) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                INSERT OR IGNORE INTO voice_sync (sample, scope) SELECT id, ? FROM voice_samples WHERE id = ?
+            """, (scope, sample))
+
+    def set_voice_sync(self, sample: str, scope: str, contact: str | None, status: str) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                UPDATE voice_sync SET scope = ?, contact = ?, status = ? WHERE sample = ? AND scope IN ('', ?)
+            """, (scope, contact, status, sample, scope))
+
+    def voice_sample(self, identifier: str) -> dict | None:
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute("""
+                SELECT s.recording_id, s.speaker, s.version, s.intervals, s.vector, p.name
+                FROM voice_samples s JOIN voice_profiles p ON p.id = s.profile_id WHERE s.id = ?
+            """, (identifier,)).fetchone()
+        if row is None:
+            return None
+        record, speaker, version, intervals, vector, name = row
+        return dict(record=record, speaker=speaker, version=version, intervals=json.loads(intervals),
+                    vector=json.loads(vector), name=name)
+
+    def rename_voice_profile(self, identifier: str, name: str) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            if not db.execute("UPDATE voice_profiles SET name = ? WHERE id = ?",
+                              (clean_name(name), identifier)).rowcount:
+                raise ValueError("Голос уже удалён.")
+
+    def forget_voices(self, *, profile: str | None = None, sample: str | None = None) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if sample:
+                db.execute("DELETE FROM voice_samples WHERE id = ?", (sample,))
+            elif profile:
+                db.execute("DELETE FROM voice_samples WHERE profile_id = ?", (profile,))
+            else:
+                db.execute("DELETE FROM voice_samples")
+            self._drop_empty_profiles(db)
 
     def save_transcript(self, record: Recording, draft: Path) -> None:
         # Serialize publication with delete(), including the final file rename.
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            exists = db.execute(
-                "SELECT 1 FROM recordings WHERE id = ? AND transcript_name = ?",
-                (record.id, record.transcript_name),
-            ).fetchone()
-            if not exists:
-                raise ValueError("Запись уже удалена из истории.")
+            self._require_record(db, record)
             self._write_transcript(record, draft)
 
     def _write_transcript(self, record: Recording, draft: Path) -> None:
@@ -177,7 +431,11 @@ class History:
             self.pending_deletes.mkdir(exist_ok=True)
             moved = []
             try:
-                for name, directory, suffix in zip(row, (self.transcripts, self.audio), (".txt", ".flac"), strict=True):
+                names = [(row[0], self.transcripts, ".txt"), (row[1], self.audio, ".flac")]
+                if row[1]:
+                    names.extend((f"{Path(row[1]).stem}.{role}.flac", self.audio, ".flac")
+                                 for role in ("mic", "output"))
+                for name, directory, suffix in names:
                     if not name:
                         continue
                     if Path(name).name != name or Path(name).suffix != suffix:
@@ -187,6 +445,10 @@ class History:
                         staged = self.pending_deletes / name
                         original.replace(staged)
                         moved.append((original, staged))
+                db.execute("DELETE FROM voice_samples WHERE recording_id = ?", (identifier,))
+                self._drop_empty_profiles(db)
+                db.execute("DELETE FROM speaker_publications WHERE recording_id = ?", (identifier,))
+                db.execute("DELETE FROM speaker_transcripts WHERE recording_id = ?", (identifier,))
                 db.execute("DELETE FROM recordings WHERE id = ?", (identifier,))
                 db.commit()
             except (OSError, sqlite3.Error, ValueError):
@@ -206,8 +468,10 @@ class History:
         for staged in self.pending_deletes.iterdir():
             if not staged.is_file() or staged.suffix not in {".txt", ".flac"}:
                 continue
+            pattern = re.fullmatch(r"(.+)\.(mic|output)\.flac", staged.name)
+            audio_name = f"{pattern[1]}.flac" if pattern else staged.name
             record = db.execute(
-                "SELECT 1 FROM recordings WHERE transcript_name = ? OR audio_name = ?", (staged.name, staged.name)
+                "SELECT 1 FROM recordings WHERE transcript_name = ? OR audio_name = ?", (staged.name, audio_name),
             ).fetchone()
             original = (self.transcripts if staged.suffix == ".txt" else self.audio) / staged.name
             if record and not original.exists():

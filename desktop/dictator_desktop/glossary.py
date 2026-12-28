@@ -113,22 +113,26 @@ def read_glossary(path: Path) -> list[GlossaryEntry]:
     return terms
 
 
-def combine_glossaries(default: list[GlossaryEntry], custom: list[GlossaryEntry]) -> list[GlossaryEntry]:
-    # Reserve corporate spellings first, including ambiguous aliases the user marked to keep.
-    custom_spellings = {
-        words
-        for entry in custom
-        for spelling in (entry["term"], *entry.get("variants", []))
-        if (words := phrase_words(spelling))
-    }
-    return [
-        {
-            **entry,
-            "exact_only": True,
-            "variants": [alias for alias in entry.get("variants", []) if phrase_words(alias) not in custom_spellings],
-        }
-        for entry in default if phrase_words(entry["term"]) not in custom_spellings
-    ] + custom
+def combine_glossaries(
+    default: list[GlossaryEntry], custom: list[GlossaryEntry], team: list[GlossaryEntry] | None = None,
+) -> list[GlossaryEntry]:
+    # Keep conflicts within a layer for GlossaryMatcher to treat as ambiguous.
+    reserved = set()
+    merged = []
+    for layer, exact_only in ((custom, False), (team or [], False), (default, True)):
+        available = []
+        for entry in layer:
+            if phrase_words(entry["term"]) in reserved:
+                continue
+            row = {**entry, "variants": [alias for alias in entry.get("variants", [])
+                                        if phrase_words(alias) not in reserved]}
+            if exact_only:
+                row["exact_only"] = True
+            available.append(row)
+        reserved.update(words for entry in available for spelling in (entry["term"], *entry["variants"])
+                        if (words := phrase_words(spelling)))
+        merged.extend(available)
+    return merged
 
 
 WORD = re.compile(r"(?<!\w)\.?[^\W_]+(?:[._/:'’][^\W_]+)*[+#]*")

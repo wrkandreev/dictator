@@ -1,4 +1,4 @@
-Dictator distributes the unmodified Qt 6.10.2, PySide6 Essentials 6.10.2,
+Dictator distributes the unmodified Qt 6.10.2, PySide6 6.10.2,
 and Shiboken6 6.10.2 shared libraries under the GNU LGPL version 3.
 
 Copyright The Qt Company Ltd. and the respective contributors.

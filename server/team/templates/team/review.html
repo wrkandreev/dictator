@@ -1,0 +1,15 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<h1>{{ proposal.get_kind_display }} · {{ proposal.get_status_display }}</h1>
+<p>{{ proposal.author }} · версия {{ proposal.revision }}</p>
+<dl>{% for key, val in payload.items %}<dt>{{ key }}</dt><dd>{{ val }}</dd>{% endfor %}</dl>
+{% if evidence %}<p><a href="{% url 'admin:team_authorization_change' evidence %}">Открыть подтверждение</a></p>{% endif %}
+{% if current %}<h2>В действующем словаре</h2><p>{{ current.term }} — {{ current.variants|join:", " }}</p>{% endif %}
+{% if pending %}
+<form method="post">
+  {% csrf_token %}
+  {{ form.as_p }}
+  <input type="submit" value="Сохранить решение">
+</form>
+{% else %}<p>{{ proposal.comment }}</p>{% endif %}
+{% endblock %}

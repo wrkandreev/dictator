@@ -1,0 +1,17 @@
+Optional voice components downloaded by Dictator
+
+Nemotron 3 Diarization, Q8_0 GGUF
+Copyright NVIDIA and respective contributors. OpenMDW License 1.1.
+https://huggingface.co/nvidia/Nemotron-3-Diarization
+https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf/tree/dfb4385f5adcd8a108821404b787dbf3835b4590
+
+ECAPA-TDNN, SpeechBrain VoxCeleb, ONNX export
+Apache License 2.0. See the upstream notices and the ONNX export model card.
+https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb
+https://huggingface.co/Pawls2theWall/equivl-ecapa-voxceleb-onnx/tree/4393ad2afd9af3621bcf602ac49e380c9de8306b
+
+transcribe-cpp and transcribe-cpp-native 0.6.0
+MIT License. Licenses for the runtime and bundled third-party components
+are provided in the respective wheel distributions.
+https://pypi.org/project/transcribe-cpp/0.6.0/
+https://pypi.org/project/transcribe-cpp-native/0.6.0/

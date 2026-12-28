@@ -10,19 +10,25 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from dictator_desktop.glossary import (
     AGENT_PROMPT, DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
     import_glossary, read_glossary,
 )
+from dictator_desktop.directory_ui import DirectoryControls
 from dictator_desktop.history import History, Recording, flac_duration, search_terms
 from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
-from dictator_desktop.ui import ACCENT, INK, STYLE, DeviceChoice, DropArea, HistoryRow, icon
+from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, apply_theme, icon
+from dictator_desktop.voice_ui import VoiceControls
+from dictator_desktop.voice_library import VoiceLibrary
+from dictator_desktop.voice_sync import VoiceSync
+from dictator_desktop.team_client import TeamClient
+from dictator_desktop.team_ui import TeamControls
 
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
@@ -85,12 +91,14 @@ def transcript_html(text: str) -> str:
     return f'<body style="color: {INK}; font-family: Segoe UI; font-size: 15px">{"".join(parts)}</body>'
 
 
-class DictatorWindow(QMainWindow):
+class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, DirectoryControls):
     def __init__(self, data_dir: Path):
         super().__init__()
         self.history = History(data_dir)
         self.runtime = Runtime(data_dir)
         self.glossary_path = data_dir / GLOSSARY_FILENAME
+        self.team = TeamClient(data_dir, self)
+        self.voice_sync = VoiceSync(self.team, self.history, self)
         self.events = queue.Queue()
         self.task: Task | None = None
         self.operation = ""
@@ -100,6 +108,8 @@ class DictatorWindow(QMainWindow):
         self.records: dict[str, Recording] = {}
         self.selected: str | None = None
         self.transcript_text = ""
+        self.voice_document = self.voice_undo = self.voice_player = self.playing = None
+        self.voice_matches = {}
         self.search_version = 0
         self.search_cancel: threading.Event | None = None
         self.meeting_stop: threading.Event | None = None
@@ -119,6 +129,14 @@ class DictatorWindow(QMainWindow):
         self.setFont(font)
         self.setStyleSheet(STYLE)
         self.build()
+        self.update_voice_options()
+        self.team.changed.connect(self.refresh_team)
+        self.team.changed.connect(self.refresh_visible_voices)
+        self.team.changed.connect(self.refresh_visible_directory)
+        self.voice_sync.changed.connect(self.refresh_visible_voices)
+        self.team.revoked.connect(self.clear_team_matches)
+        self.refresh_team()
+        QTimer.singleShot(0, self.team.startup)
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self.start_search)
@@ -145,9 +163,13 @@ class DictatorWindow(QMainWindow):
         self.upload_page = self.build_upload()
         self.settings_page = self.build_settings() if self.nav_settings is not None else None
         self.history_page = self.build_history()
+        self.voices_page = self.build_voices()
         self.glossary_page = self.build_glossary()
+        self.directory_page = self.build_directory()
         self.detail_page = self.build_detail()
-        for page in (self.upload_page, self.settings_page, self.history_page, self.glossary_page, self.detail_page):
+        self.team_page = self.build_team()
+        for page in (self.upload_page, self.settings_page, self.history_page, self.voices_page, self.glossary_page,
+                     self.directory_page, self.detail_page, self.team_page):
             if page is not None:
                 self.pages.addWidget(page)
         row.addWidget(self.pages, 1)
@@ -179,11 +201,20 @@ class DictatorWindow(QMainWindow):
             if sys.platform in {"win32", "linux"} else None
         )
         self.nav_history = button("История", lambda: self.navigate(self.history_page), "nav", "history")
+        self.nav_voices = button("Голоса", lambda: self.navigate(self.voices_page), "nav", "microphone")
         self.nav_glossary = button("Словарь", lambda: self.navigate(self.glossary_page), "nav", "book")
-        for item in (self.nav_upload, self.nav_history, self.nav_glossary, self.nav_settings):
+        self.nav_directory = button("Справочник", lambda: self.navigate(self.directory_page), "nav", "folder")
+        for item in (self.nav_upload, self.nav_history, self.nav_voices, self.nav_directory, self.nav_glossary,
+                     self.nav_settings):
             if item is not None:
                 item.setCheckable(True)
                 layout.addWidget(item)
+        self.nav_team = button("Команда", lambda: self.navigate(self.team_page), "nav", "brand")
+        self.nav_team.setCheckable(True)
+        layout.addWidget(self.nav_team)
+        self.team_notice = button("Обновления Тензум", lambda: self.navigate(self.team_page), "nav")
+        self.team_notice.hide()
+        layout.addWidget(self.team_notice)
         layout.addStretch()
         self.rail_activity = label(style="railActivity")
         self.rail_activity.setWordWrap(True)
@@ -244,6 +275,8 @@ class DictatorWindow(QMainWindow):
             self.record_hint.setWordWrap(True)
             self.record_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             live.addWidget(self.record_hint)
+            settings = button("Настройки звука и голосов", lambda: self.navigate(self.settings_page), "back")
+            live.addWidget(settings, 0, CENTER)
             self.meeting_recover = button("Сохранить запись", self.recover_meeting, "primary")
             self.meeting_recover.hide()
             live.addWidget(self.meeting_recover, 0, CENTER)
@@ -344,15 +377,24 @@ class DictatorWindow(QMainWindow):
         layout.addWidget(label("Настройки", "pageTitle"))
         card = QFrame()
         card.setObjectName("surface")
-        layout.addWidget(card, 1)
-        controls = column(card, (30, 30, 30, 30), 10)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(card)
+        layout.addWidget(scroll, 1)
+        controls = column(card, (26, 22, 26, 22), 8)
         controls.addWidget(label("Звук встречи", "cardTitle"))
-        intro = label("В запись попадут микрофон и весь звук выбранных наушников или динамиков.", muted=True)
+        intro = label(
+            "Записываются микрофон и весь звук выбранных наушников или динамиков. "
+            "Предупредите участников перед началом записи.", muted=True,
+        )
         intro.setWordWrap(True)
+        intro.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         controls.addWidget(intro)
-        self.mic_choice, self.output_choice = DeviceChoice(), DeviceChoice()
+        self.mic_choice, self.output_choice = QComboBox(), QComboBox()
         for title, choice in (("Микрофон", self.mic_choice), ("Наушники или динамики", self.output_choice)):
-            controls.addSpacing(12)
+            controls.addSpacing(5)
             controls.addWidget(label(title, "sectionTitle"))
             choice.setAccessibleName(title)
             choice.setPlaceholderText("Выберите устройство")
@@ -361,13 +403,44 @@ class DictatorWindow(QMainWindow):
             choice.setEnabled(False)
             choice.currentIndexChanged.connect(self.save_devices)
             controls.addWidget(choice)
-        controls.addSpacing(12)
+        controls.addSpacing(6)
         self.meeting_refresh = button("Обновить устройства", self.refresh_devices)
         self.meeting_refresh.setEnabled(False)
         controls.addWidget(self.meeting_refresh, 0, LEFT)
         self.device_status = label("Подготовка приложения", "small", True)
         self.device_status.setWordWrap(True)
         controls.addWidget(self.device_status)
+        controls.addSpacing(9)
+        voices = QHBoxLayout()
+        voices.addWidget(label("Голоса", "sectionTitle"), 1)
+        self.manage_voices_button = button("Открыть голоса", lambda: self.navigate(self.voices_page))
+        voices.addWidget(self.manage_voices_button)
+        controls.addLayout(voices)
+        self.voice_toggle = QCheckBox("Разделять речь по участникам")
+        self.voice_toggle.setChecked(self.settings.value("voices/enabled", False, type=bool))
+        controls.addWidget(self.voice_toggle)
+        self.voice_mode = QComboBox()
+        self.voice_mode.setAccessibleName("Кто говорит в микрофон")
+        for title, key in (("Микрофон · подпись источника", "mic"), ("Говорю только я", "self"),
+                           ("Переговорная · разделять голоса на микрофоне", "room")):
+            self.voice_mode.addItem(title, key)
+        self.voice_mode.setCurrentIndex(max(0, self.voice_mode.findData(self.settings.value("voices/mic", "mic"))))
+        self.voice_mode.setMaximumWidth(540)
+        controls.addWidget(self.voice_mode)
+        self.voice_profiles_toggle = QCheckBox("Предлагать знакомые имена")
+        self.voice_profiles_toggle.setChecked(self.settings.value("voices/profiles", False, type=bool))
+        controls.addWidget(self.voice_profiles_toggle)
+        voice_hint = label(
+            "Dictator сохраняет отдельные дорожки встречи. При первом использовании скачает модель "
+            "разделения (109 МБ) и библиотеку. Модель профилей (42 МБ) загружается при сохранении первого "
+            "образца.", "small", True,
+        )
+        voice_hint.setWordWrap(True)
+        voice_hint.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        controls.addWidget(voice_hint)
+        self.voice_toggle.toggled.connect(self.update_voice_options)
+        self.voice_mode.currentIndexChanged.connect(self.update_voice_options)
+        self.voice_profiles_toggle.toggled.connect(self.update_voice_options)
         controls.addStretch()
         return page
 
@@ -392,6 +465,23 @@ class DictatorWindow(QMainWindow):
         self.default_glossary_terms = button("Термины", self.choose_default_terms)
         default_row.addWidget(self.default_glossary_terms)
         dictionaries.addLayout(default_row)
+        divider = QFrame()
+        divider.setObjectName("dictionaryDivider")
+        divider.setFixedHeight(1)
+        dictionaries.addWidget(divider)
+
+        team_row = QHBoxLayout()
+        team_info = QVBoxLayout()
+        team_info.addWidget(label("Словарь Тензум", "sectionTitle"))
+        self.team_glossary_status = label(style="small", muted=True)
+        team_info.addWidget(self.team_glossary_status)
+        team_row.addLayout(team_info, 1)
+        self.team_glossary_enabled = QCheckBox("Использовать")
+        self.team_glossary_enabled.setChecked(self.settings.value("team/glossary", True, type=bool))
+        self.team_glossary_enabled.toggled.connect(self.team_glossary_toggled)
+        team_row.addWidget(self.team_glossary_enabled)
+        team_row.addWidget(button("Команда", lambda: self.navigate(self.team_page)))
+        dictionaries.addLayout(team_row)
         divider = QFrame()
         divider.setObjectName("dictionaryDivider")
         divider.setFixedHeight(1)
@@ -626,6 +716,9 @@ class DictatorWindow(QMainWindow):
         self.retry_meeting.hide()
         actions.addWidget(self.retry_meeting)
         actions.addWidget(self.play_meeting)
+        self.voice_reprocess = button("Обработка", self.voice_actions)
+        self.voice_reprocess.hide()
+        actions.addWidget(self.voice_reprocess)
         self.delete_button = button("Удалить запись", self.delete_selected, "danger", "trash")
         actions.addWidget(self.delete_button)
         layout.addLayout(actions)
@@ -655,7 +748,37 @@ class DictatorWindow(QMainWindow):
         self.copy_text_button.setEnabled(False)
         reader_header.addWidget(self.copy_text_button)
         reader_layout.addLayout(reader_header)
+        self.voice_toolbar = QWidget()
+        toolbar = QHBoxLayout(self.voice_toolbar)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        self.voice_filter = QComboBox()
+        self.voice_filter.setAccessibleName("Реплики участника")
+        self.voice_filter.currentIndexChanged.connect(self.render_voice_text)
+        self.voice_filter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        toolbar.addWidget(self.voice_filter, 1)
+        self.voice_menu_button = button("Участник", lambda: self.voice_menu(self.voice_filter.currentData()))
+        toolbar.addWidget(self.voice_menu_button)
+        self.voice_echo = QCheckBox("Повторы")
+        self.voice_echo.setAccessibleName("Показать повторы из-за эха")
+        self.voice_echo.toggled.connect(self.render_voice_text)
+        toolbar.addWidget(self.voice_echo)
+        reader_layout.addWidget(self.voice_toolbar)
+        self.voice_toolbar.hide()
         self.transcript = QTextBrowser()
+        self.transcript.setOpenLinks(False)
+        self.transcript.anchorClicked.connect(self.transcript_link)
+        self.transcript.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+        def transcript_menu(point):
+            menu = self.transcript.createStandardContextMenu()
+            menu.addSeparator()
+            item = menu.addAction("Предложить термин")
+            if menu.exec(self.transcript.mapToGlobal(point)) == item:
+                self.propose_term()
+
+        self.transcript.customContextMenuRequested.connect(transcript_menu)
+        self.team_term_action = button("Предложить термин", self.propose_term, "back")
+        reader_layout.addWidget(self.team_term_action, 0, LEFT)
         self.transcript.setAccessibleName("Текст стенограммы")
         self.transcript.document().setDocumentMargin(0)
         reader_layout.addWidget(self.transcript, 1)
@@ -678,17 +801,34 @@ class DictatorWindow(QMainWindow):
         layout.addLayout(panels, 1)
         self.detail_notice = label(style="small", muted=True)
         self.detail_notice.setMinimumHeight(17)
-        layout.addWidget(self.detail_notice)
+        footer = QHBoxLayout()
+        footer.addWidget(self.detail_notice, 1)
+        self.detail_notice.setWordWrap(True)
+        self.detail_cancel = button("Отменить обработку", self.cancel)
+        self.detail_cancel.hide()
+        footer.addWidget(self.detail_cancel)
+        layout.addLayout(footer)
         return page
 
     def navigate(self, page: QWidget) -> bool:
         if (page is not self.detail_page and self.pages.currentWidget() is self.detail_page
                 and not self.save_note(quiet=True)):
             return False
+        if page is not self.detail_page and self.pages.currentWidget() is self.detail_page:
+            self.stop_replica()
+            self.voice_undo = None
         self.pages.setCurrentWidget(page)
         self.nav_upload.setChecked(page is self.upload_page)
         self.nav_history.setChecked(page in (self.history_page, self.detail_page))
+        self.nav_voices.setChecked(page is self.voices_page)
+        if page is self.voices_page:
+            self.refresh_voice_library()
+        self.nav_directory.setChecked(page is self.directory_page)
+        if page is self.directory_page:
+            self.render_directory()
+            self.team.refresh_directory()
         self.nav_glossary.setChecked(page is self.glossary_page)
+        self.nav_team.setChecked(page is self.team_page)
         if self.nav_settings is not None:
             self.nav_settings.setChecked(page is self.settings_page)
         self.rail_activity.setVisible(self.task is not None and page is not self.upload_page)
@@ -790,6 +930,8 @@ class DictatorWindow(QMainWindow):
         dialog = QMessageBox(QMessageBox.Icon.Warning, "Удаление записи", record.source_name, parent=self)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
         files = "Стенограмма, аудиозапись и личная заметка" if record.audio_name else "Стенограмма и личная заметка"
+        if self.history.has_samples(identifier):
+            files += ", а также образцы голосов из этой записи"
         dialog.setInformativeText(f"{files} будут удалены.")
         remove = dialog.addButton("Удалить", QMessageBox.ButtonRole.DestructiveRole)
         cancel = dialog.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
@@ -799,10 +941,21 @@ class DictatorWindow(QMainWindow):
         if dialog.clickedButton() != remove:
             return
         try:
+            if self.selected == record.id:
+                self.stop_replica()
             self.history.delete(record.id)
+            self.voice_matches.clear()
         except (OSError, sqlite3.Error, ValueError) as error:
             QMessageBox.warning(self, "Не удалось удалить запись", str(error))
             return
+        for identifier, draft in self.team.drafts().items():
+            if (draft.get("local") or {}).get("record") == record.id:
+                self.team.remove_draft(identifier)
+        references = self.team.cache.get("voice_references", private=True) or {}
+        if any(value["record"] == record.id for value in references.values()):
+            self.team.cache.put("voice_references", {
+                key: value for key, value in references.items() if value["record"] != record.id
+            }, private=True)
         self.durations.pop(record.id, None)
         if self.selected == record.id:
             self.selected = None
@@ -815,11 +968,15 @@ class DictatorWindow(QMainWindow):
                 and (self.selected == identifier or not self.save_note(quiet=True))):
             return
         record = self.records[identifier]
+        self.stop_replica()
+        self.voice_undo = None
         self.selected = record.id
         self.record_title.setText(record.source_name)
         self.record_date.setText(self.durations.get(record.id, "") if record.audio_name else format_date(record))
         self.record_date.setVisible(bool(self.record_date.text()))
         self.detail_notice.clear()
+        self.detail_cancel.setVisible(self.task is not None and
+                                      (self.processing_meeting(identifier) or self.operation.startswith(("voices_", "team_voice_"))))
         self.display_transcript(record)
         self.note.setPlainText(record.note)
         self.note_changed()
@@ -852,6 +1009,7 @@ class DictatorWindow(QMainWindow):
             self.transcript.setHtml(transcript_html(self.transcript_text))
             self.copy_button.setEnabled(True)
         self.copy_text_button.setEnabled(bool(self.transcript_text))
+        self.set_voice_detail(record, bool(self.transcript_text))
 
     def note_changed(self) -> None:
         if self.selected is not None:
@@ -921,6 +1079,8 @@ class DictatorWindow(QMainWindow):
             hint = "Выберите устройства в настройках"
         else:
             hint = "Микрофон и звук компьютера"
+            if self.runtime.voice_options[0]:
+                hint += " · разделение голосов"
         self.record_hint.setText(hint)
         self.retry_meeting.setEnabled(idle)
         if self.operation in MEETING_JOBS:
@@ -1062,6 +1222,8 @@ class DictatorWindow(QMainWindow):
 
     def start(self, operation, work, filename: str = "") -> None:
         task = self.task = Task()
+        if operation in MEETING_JOBS | {"video", "voices_preview"}:
+            self.runtime.capture_glossary(task)
         self.operation = operation
         self.choose_button.setEnabled(False)
         self.drop.setAcceptDrops(False)
@@ -1071,12 +1233,23 @@ class DictatorWindow(QMainWindow):
         self.upload_notice.clear()
         self.cancel_button.show()
         self.meeting_saved = None
+        if self.settings_page is not None:
+            self.voice_toggle.setEnabled(False)
+            self.voice_mode.setEnabled(False)
+            self.voice_profiles_toggle.setEnabled(False)
+        self.update_voice_library_actions()
+        self.voice_reprocess.setEnabled(False)
         heading, stage = {
             "prepare": ("Подготовка приложения", "Инициализация"),
             "video": ("Расшифровка видео", "Открытие видео"),
             "meeting": ("Запись встречи", "Подключение устройств"),
             "meeting_recover": ("Восстановление встречи", "Сохранение аудиозаписи"),
             "meeting_retry": ("Расшифровка встречи", "Подготовка аудиозаписи"),
+            "voices_preview": ("Обработка голосов", "Подготовка аудио"),
+            "voices_matches": ("Знакомые голоса", "Поиск образцов"),
+            "voices_sample": ("Сохранение образца", "Подготовка аудио"),
+            "voices_relink": ("Привязка видео", "Открытие файла"),
+            "team_voice_find": ("Командные голоса", "Сравнение голосов"),
         }[operation]
         self.job_title.setText(heading)
         self.job_filename.setText(filename)
@@ -1123,6 +1296,11 @@ class DictatorWindow(QMainWindow):
         self.upload_states.setCurrentIndex(1)
         self.rail_activity.setText(stage)
         self.job_stage.setText(stage)
+        if self.pages.currentWidget() is self.detail_page and (
+            self.operation.startswith(("voices_", "team_voice_")) or self.processing_meeting(self.selected)
+        ):
+            self.detail_notice.setText(stage)
+            self.detail_cancel.show()
         self.job_percent.setText("" if amount is None else f"{int(amount)}%")
         meter = self.progress
         if amount is None:
@@ -1169,7 +1347,19 @@ class DictatorWindow(QMainWindow):
         self.operation = ""
         self.rail_activity.hide()
         self.upload_states.setCurrentIndex(0)
-        if operation in MEETING_JOBS:
+        self.detail_cancel.hide()
+        if self.settings_page is not None:
+            self.voice_toggle.setEnabled(True)
+            self.update_meeting_controls()
+            self.voice_mode.setEnabled(self.runtime.voice_options[0])
+            self.voice_profiles_toggle.setEnabled(self.runtime.voice_options[0])
+        self.update_voice_library_actions()
+        self.voice_reprocess.setEnabled(self.ready)
+        if operation.startswith("team_voice_"):
+            notice = self.finish_team_voice(event, result)
+        elif operation.startswith("voices_"):
+            notice = self.finish_voice_job(event, operation, result)
+        elif operation in MEETING_JOBS:
             notice = self.finish_meeting(event, result)
         elif event == "error":
             self.error = str(result)
@@ -1194,6 +1384,39 @@ class DictatorWindow(QMainWindow):
         self.update_meeting_controls()
         if self.settings_page is not None and operation == "prepare" and self.ready:
             self.refresh_devices()
+        record = result.record if isinstance(result, MeetingResult) else result
+        if (isinstance(record, Recording) and self.selected == record.id
+                and self.pages.currentWidget() is self.detail_page and self.runtime.voice_options[2]):
+            self.request_voice_matches(record)
+
+    def finish_voice_job(self, event, operation, result) -> str:
+        if event == "error":
+            notice = str(result) if isinstance(result, str) and len(result) < 280 else "Обработка голосов не удалась."
+        elif event == "cancelled":
+            notice = "Операция отменена."
+        elif operation == "voices_preview":
+            self.show_voice_preview(result)
+            return "Проверка новой версии завершена."
+        elif operation == "voices_sample":
+            notice = "Голос сохранён. Статус синхронизации доступен в разделе «Голоса»."
+            if self.pages.currentWidget() is self.voices_page:
+                self.refresh_voice_library()
+            self.voice_sync.sync()
+        elif operation == "voices_relink":
+            notice = "Исходное видео привязано."
+            if self.selected == result.id:
+                self.display_transcript(result)
+        else:
+            identifier, revision, matches = result
+            document = self.history.speaker_document(identifier)
+            if document and document["revision"] == revision and self.runtime.voice_options[2]:
+                self.voice_matches[identifier] = matches
+                if self.selected == identifier:
+                    self.render_voice_text()
+            notice = "Проверьте подсказки у подписей участников." if matches else "Знакомые голоса не найдены."
+        if self.pages.currentWidget() is self.detail_page:
+            self.detail_notice.setText(notice)
+        return notice
 
     def finish_meeting(self, event: str, result) -> str:
         self.meeting_stop = None
@@ -1217,7 +1440,7 @@ class DictatorWindow(QMainWindow):
             if result.warning:
                 self.error = result.warning
                 self.error_button.show()
-                notice = "Встреча сохранена частично"
+                notice = result.warning
         else:
             notice = "Запись не содержит аудио"
         if isinstance(result, MeetingResult) and self.pages.currentWidget() is self.upload_page:
@@ -1273,7 +1496,7 @@ class DictatorWindow(QMainWindow):
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("Dictator")
-    app.setStyle("Fusion")
+    apply_theme(app)
     default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
     data_dir = Path(os.environ.get("DICTATOR_DATA_DIR") or default_dir)
     try:

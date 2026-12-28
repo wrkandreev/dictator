@@ -42,16 +42,10 @@ def timestamp(seconds: float) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
-def transcribe(model, audio_path: Path, transcript_path: Path, glossary: GlossaryMatcher | None = None) -> None:
+def recognize_segments(model, audio_path: Path):
     import numpy as np
 
-    use_confidence = glossary is not None and glossary.uses_token_confidence
-    if use_confidence:
-        model = model.with_timestamps()
-    with (
-        wave.open(str(audio_path), "rb") as audio,
-        transcript_path.open("w", encoding="utf-8-sig", newline="\r\n") as transcript,
-    ):
+    with wave.open(str(audio_path), "rb") as audio:
         total_frames = audio.getnframes()
         last_percent = 0
         frames_read = audio.tell()
@@ -61,23 +55,14 @@ def transcribe(model, audio_path: Path, transcript_path: Path, glossary: Glossar
             if len(samples) >= SAMPLE_RATE // 10:
                 offset = frames_read / SAMPLE_RATE
                 for segment in model.recognize(samples, sample_rate=SAMPLE_RATE, batch_size=1):
-                    # Let the next block recognize speech that reaches this block's edge.
+                    # Read a segment touching the edge again in the following block.
                     if block_end < total_frames and segment.end >= len(samples) / SAMPLE_RATE - 0.15:
                         restart = frames_read + round(segment.start * SAMPLE_RATE)
                         if frames_read < restart < block_end:
                             audio.setpos(restart)
                             break
-                    text = segment.text
-                    if glossary is not None:
-                        text = (
-                            glossary.apply(text, segment.tokens, segment.logprobs)
-                            if use_confidence else glossary.apply(text)
-                        )
-                    text = text.strip()
-                    if text:
-                        start = timestamp(offset + segment.start)
-                        end = timestamp(offset + segment.end)
-                        transcript.write(f"[{start} – {end}] {text}\n")
+                    if segment.text.strip():
+                        yield offset, segment
                     percent = min(99, int((frames_read + segment.end * SAMPLE_RATE) * 100 / total_frames))
                     if percent > last_percent:
                         print(json.dumps({"percent": percent}), flush=True)
@@ -89,17 +74,52 @@ def transcribe(model, audio_path: Path, transcript_path: Path, glossary: Glossar
                 last_percent = percent
 
 
+def timed_segment(offset, segment) -> dict:
+    start, end = round((offset + segment.start) * 1000), round((offset + segment.end) * 1000)
+    tokens = []
+    if (segment.tokens and segment.timestamps is not None and segment.end_timestamps is not None
+            and segment.logprobs is not None
+            and len(segment.tokens) == len(segment.timestamps) == len(segment.end_timestamps) == len(segment.logprobs)):
+        for text, first, last, prob in zip(
+            segment.tokens, segment.timestamps, segment.end_timestamps, segment.logprobs
+        ):
+            left = max(start, min(end - 1, round((offset + segment.start + first) * 1000)))
+            right = min(end, max(left + 1, round((offset + segment.start + last) * 1000)))
+            tokens.append([text, left, right, float(prob)])
+    return dict(start=start, end=max(start + 1, end), text=segment.text.strip(), tokens=tokens)
+
+
+def transcribe(model, audio_path: Path, transcript_path: Path, glossary: GlossaryMatcher | None = None) -> None:
+    use_confidence = glossary is not None and glossary.uses_token_confidence
+    if use_confidence:
+        model = model.with_timestamps()
+    with transcript_path.open("w", encoding="utf-8-sig", newline="\r\n") as transcript:
+        for offset, segment in recognize_segments(model, audio_path):
+            text = segment.text
+            if glossary is not None:
+                text = glossary.apply(text, segment.tokens, segment.logprobs) if use_confidence else glossary.apply(text)
+            if text.strip():
+                start, end = timestamp(offset + segment.start), timestamp(offset + segment.end)
+                transcript.write(f"[{start} – {end}] {text.strip()}\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("models", type=Path)
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--glossary", type=Path)
+    parser.add_argument("--timed", action="store_true")
     args = parser.parse_args()
     if (args.audio is None) != (args.output is None):
         parser.error("--audio and --output must be used together")
     model = load_models(args.models)
     if args.audio is not None:
+        if args.timed:
+            segments = [timed_segment(offset, segment)
+                        for offset, segment in recognize_segments(model.with_timestamps(), args.audio)]
+            args.output.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+            return
         glossary = None
         if args.glossary is not None:
             try:

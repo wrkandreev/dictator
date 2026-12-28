@@ -1,6 +1,10 @@
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QComboBox, QFrame, QStyle, QStyledItemDelegate
+from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QFrame, QHeaderView, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+)
 
 
 INK = "#162421"
@@ -8,9 +12,47 @@ MUTED = "#53645e"
 ACCENT = "#28564a"
 SURFACE = "#ffffff"
 LINE = "#dce5e0"
+BACKGROUND = "#f5f7f6"
+SELECTION = "#cde2d6"
+
+
+def apply_theme(app: QApplication) -> None:
+    # Fusion otherwise inherits the system palette, even when the window uses light surfaces.
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    app.setStyle("Fusion")
+    palette = QPalette()
+    role = QPalette.ColorRole
+    for key, color in {
+        role.Window: BACKGROUND,
+        role.WindowText: INK,
+        role.Base: SURFACE,
+        role.AlternateBase: BACKGROUND,
+        role.Text: INK,
+        role.Button: SURFACE,
+        role.ButtonText: INK,
+        role.ToolTipBase: SURFACE,
+        role.ToolTipText: INK,
+        role.PlaceholderText: MUTED,
+        role.Highlight: SELECTION,
+        role.HighlightedText: INK,
+        role.Accent: ACCENT,
+        role.Link: ACCENT,
+        role.LinkVisited: ACCENT,
+        role.BrightText: SURFACE,
+        role.Light: SURFACE,
+        role.Midlight: LINE,
+        role.Mid: "#75897f",
+        role.Dark: "#465e54",
+        role.Shadow: INK,
+    }.items():
+        palette.setColor(key, QColor(color))
+    for key in (role.WindowText, role.Text, role.ButtonText, role.PlaceholderText):
+        palette.setColor(QPalette.ColorGroup.Disabled, key, QColor(MUTED))
+    app.setPalette(palette)
+
 
 STYLE = """
-QMainWindow, QStackedWidget#pages { background: #f5f7f6; }
+QMainWindow, QStackedWidget#pages, QDialog { background: #f5f7f6; }
 QWidget { color: #162421; }
 QLabel[muted="true"] { color: #53645e; }
 QLabel#pageTitle { font-size: 30px; font-weight: 700; }
@@ -69,17 +111,52 @@ QPushButton#record:disabled { background: #bf8286; border-color: #f4e3e4; }
 QPushButton#stop { background: #c62c39; color: white; border-color: #c62c39; }
 QPushButton#stop:hover { background: #a9202c; }
 QPushButton#stop:focus { border-color: #cb8e83; }
-QLineEdit#historySearch {
+QLineEdit {
     background: white; border: 1px solid #cbd9d1; border-radius: 8px; padding: 8px 11px;
     selection-background-color: #cde2d6; selection-color: #162421;
 }
-QLineEdit#historySearch:focus { border-color: #4b7869; }
-QComboBox { background: white; border: 1px solid #cbd9d1; border-radius: 8px; padding: 8px 11px; }
-QComboBox:focus { border-color: #4b7869; }
+QLineEdit:focus { border-color: #4b7869; }
+QCheckBox { spacing: 7px; }
+QCheckBox:disabled { color: #53645e; }
+QCheckBox::indicator, QListWidget::indicator {
+    width: 14px; height: 14px; border-radius: 3px; border: 1px solid #53645e;
+    background: white;
+}
+QCheckBox::indicator:hover, QListWidget::indicator:hover { border-color: #28564a; }
+QCheckBox::indicator:checked, QListWidget::indicator:checked {
+    background: #28564a; border-color: #28564a; image: url("@icons@/check.png");
+}
+QCheckBox::indicator:disabled, QListWidget::indicator:disabled {
+    background: #f3f6f4; border-color: #75897f;
+}
+QCheckBox::indicator:checked:disabled, QListWidget::indicator:checked:disabled {
+    background: #53645e; border-color: #53645e;
+}
+QComboBox {
+    background: white; color: #162421; border: 1px solid #cbd9d1; border-radius: 8px;
+    padding: 8px 32px 8px 11px;
+}
+QComboBox:focus, QComboBox:hover { border-color: #4b7869; }
 QComboBox::drop-down { border: none; width: 30px; }
-QComboBox::down-arrow { image: none; }
+QComboBox::down-arrow { width: 13px; height: 13px; image: url("@icons@/chevron-down.png"); }
 QComboBox:disabled { background: #f3f6f4; color: #53645e; }
+QComboBox QAbstractItemView, QMenu {
+    background: white; color: #162421; border: 1px solid #9fb6a9;
+    selection-background-color: #cde2d6; selection-color: #162421;
+}
+QMenu::item { padding: 7px 14px; }
+QMenu::item:selected { background: #cde2d6; color: #162421; }
+QMenu::item:disabled { color: #53645e; }
 QListWidget { background: white; border: 0; outline: 0; }
+QTableWidget {
+    background: white; alternate-background-color: #f5f8f6; border: 1px solid #dce5e0;
+    selection-background-color: #cde2d6; selection-color: #162421;
+}
+QTableWidget::item { padding: 0 8px; }
+QHeaderView::section {
+    background: #eaf0ec; color: #364d43; font-weight: 600; padding: 8px;
+    border: 0; border-bottom: 1px solid #dce5e0;
+}
 QTextBrowser { background: white; border: 0; selection-background-color: #cde2d6; selection-color: #162421; }
 QPlainTextEdit {
     background: #f7f9f8; border: 1px solid #dce5e0; border-radius: 9px;
@@ -93,7 +170,46 @@ QScrollBar::handle:vertical { background: #bccbc1; min-height: 28px; border-radi
 QScrollBar::handle:vertical:hover { background: #91a69a; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-"""
+""".replace("@icons@", Path(__file__).with_name("icons").as_posix())
+
+def catalog_table(name, columns):
+    table = QTableWidget(0, len(columns))
+    table.setAccessibleName(name)
+    table.setHorizontalHeaderLabels(columns)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setShowGrid(False)
+    table.setAlternatingRowColors(True)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(34)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def catalog_selection(table):
+    item = table.item(table.currentRow(), 0)
+    return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+
+def fill_catalog_table(table, rows, selected=None):
+    if selected is None:
+        selected = catalog_selection(table)
+    table.blockSignals(True)
+    table.setRowCount(len(rows))
+    current = 0
+    for row, (identifier, cells) in enumerate(rows):
+        if identifier == selected:
+            current = row
+        for column, value in enumerate(cells):
+            item = QTableWidgetItem(str(value))
+            if column == 0:
+                item.setData(Qt.ItemDataRole.UserRole, identifier)
+            table.setItem(row, column, item)
+    if rows:
+        table.setCurrentCell(current, 0)
+    table.blockSignals(False)
+
 
 STROKES = {
     "settings": (((3, 6), (7, 6)), ((11, 6), (21, 6)), ((7, 4), (11, 4), (11, 8), (7, 8), (7, 4)),
@@ -132,17 +248,6 @@ def icon(name: str, color: str = ACCENT) -> QIcon:
         painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in stroke]))
     painter.end()
     return QIcon(pixmap)
-
-
-class DeviceChoice(QComboBox):
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(MUTED), 1.5))
-        painter.translate(self.width() - 18, self.height() / 2)
-        painter.drawPolyline(QPolygonF([QPointF(-4, -2), QPointF(0, 2), QPointF(4, -2)]))
-        painter.end()
 
 
 class DropArea(QFrame):

@@ -1,0 +1,6 @@
+{% extends "admin/change_form.html" %}
+{% block submit_buttons_bottom %}
+{% if has_change_permission %}
+<button type="submit" formaction="{% url 'admin:team_glossary_restore' original.revision %}">Подготовить восстановление версии</button>
+{% endif %}
+{% endblock %}
