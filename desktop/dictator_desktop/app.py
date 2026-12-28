@@ -391,7 +391,8 @@ class DictatorWindow(QMainWindow):
         self.retry_meeting.hide()
         actions.addWidget(self.retry_meeting)
         actions.addWidget(self.play_meeting)
-        actions.addWidget(button("Удалить запись", self.delete_selected, "danger", "trash"))
+        self.delete_button = button("Удалить запись", self.delete_selected, "danger", "trash")
+        actions.addWidget(self.delete_button)
         layout.addLayout(actions)
         head = QHBoxLayout()
         head.setSpacing(18)
@@ -519,6 +520,7 @@ class DictatorWindow(QMainWindow):
         identifier = item.data(Qt.ItemDataRole.UserRole)
         menu = QMenu(self.list)
         remove = menu.addAction("Удалить запись…")
+        remove.setEnabled(not self.processing_meeting(identifier))
         if menu.exec(self.list.viewport().mapToGlobal(point)) == remove:
             self.delete_record(identifier)
         menu.deleteLater()
@@ -531,9 +533,12 @@ class DictatorWindow(QMainWindow):
         if self.selected is not None:
             self.delete_record(self.selected)
 
+    def processing_meeting(self, identifier: str) -> bool:
+        return self.task is not None and self.meeting_saved is not None and self.meeting_saved.id == identifier
+
     def delete_record(self, identifier: str) -> None:
         record = self.records.get(identifier)
-        if record is None:
+        if record is None or self.processing_meeting(identifier):
             return
         dialog = QMessageBox(QMessageBox.Icon.Warning, "Удаление записи", record.source_name, parent=self)
         dialog.setTextFormat(Qt.TextFormat.PlainText)
@@ -567,16 +572,30 @@ class DictatorWindow(QMainWindow):
         self.record_date.setText(format_date(record))
         self.record_date.setVisible(not record.audio_name)
         self.detail_notice.clear()
+        self.display_transcript(record)
+        self.note.setPlainText(record.note)
+        self.note_changed()
+        self.navigate(self.detail_page)
+        self.transcript.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def display_transcript(self, record: Recording) -> None:
+        processing = self.processing_meeting(record.id)
+        self.delete_button.setEnabled(not processing)
+        self.delete_button.setToolTip("Сначала завершите или отмените обработку встречи." if processing else "")
         path = self.history.transcripts / record.transcript_name
         have_audio = bool(record.audio_name) and (self.history.audio / record.audio_name).is_file()
         self.play_meeting.setVisible(have_audio)
-        self.retry_meeting.setVisible(have_audio and not path.is_file() and self.meeting_page is not None)
+        self.retry_meeting.setVisible(
+            have_audio and not processing and not path.is_file() and self.meeting_page is not None
+        )
         self.retry_meeting.setEnabled(self.ready and self.task is None)
         try:
             self.transcript_text = path.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError):
             self.transcript_text = ""
-            if have_audio and not path.exists():
+            if processing:
+                self.transcript.setPlainText("Идёт распознавание. Текст появится здесь автоматически.")
+            elif have_audio and not path.exists():
                 self.transcript.setPlainText("Стенограмма ещё не сформирована.")
             else:
                 self.transcript.setPlainText("Не удалось открыть TXT. Проверьте папку стенограмм.")
@@ -585,10 +604,6 @@ class DictatorWindow(QMainWindow):
             self.transcript.setHtml(transcript_html(self.transcript_text))
             self.copy_button.setEnabled(True)
         self.copy_text_button.setEnabled(bool(self.transcript_text))
-        self.note.setPlainText(record.note)
-        self.note_changed()
-        self.navigate(self.detail_page)
-        self.transcript.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def note_changed(self) -> None:
         if self.selected is not None:
@@ -636,7 +651,15 @@ class DictatorWindow(QMainWindow):
             QMessageBox.warning(self, "Папка стенограмм", str(error))
 
     def open_meeting(self) -> None:
-        if self.navigate(self.meeting_page) and self.ready and not self.devices_requested and self.task is None:
+        if self.navigate(self.meeting_page):
+            self.ensure_devices()
+
+    def ensure_devices(self) -> None:
+        if self.pages.currentWidget() is not self.meeting_page or not self.ready or self.task is not None:
+            return
+        if self.runtime.has_pending_meeting():
+            self.meeting_stage.setText("Найдена незавершённая запись встречи")
+        elif not self.devices_requested:
             self.refresh_devices()
 
     def update_meeting_controls(self) -> None:
@@ -696,7 +719,6 @@ class DictatorWindow(QMainWindow):
         if self.operation == "meeting" and self.meeting_stop is not None:
             self.meeting_stop.set()
             self.show_progress("Завершение записи", None)
-            self.update_meeting_controls()
 
     def recover_meeting(self) -> None:
         if self.task is None and self.ready:
@@ -759,7 +781,6 @@ class DictatorWindow(QMainWindow):
             self.meeting_saved = None
             self.meeting_details.hide()
             self.meeting_cancel.setEnabled(True)
-            self.rail_activity.setText("Запись встречи" if operation == "meeting" else "Обработка встречи")
             self.rail_activity.setVisible(self.pages.currentWidget() is not self.meeting_page)
             status = {
                 "meeting_devices": "Поиск устройств",
@@ -804,6 +825,10 @@ class DictatorWindow(QMainWindow):
 
     def show_progress(self, stage: str, amount: float | None) -> None:
         if self.operation in MEETING_JOBS:
+            if self.meeting_stop is not None and self.meeting_stop.is_set():
+                self.hide_capture()
+                self.update_meeting_controls()
+            self.rail_activity.setText(stage)
             self.meeting_stage.setText(stage)
             self.meeting_progress.show()
             meter = self.meeting_progress
@@ -899,14 +924,20 @@ class DictatorWindow(QMainWindow):
         self.update_meeting_controls()
         if self.meeting_page is not None and operation == "prepare":
             self.meeting_stage.setText("Выберите устройства для записи" if self.ready else "Сначала подготовьте приложение")
-            if self.pages.currentWidget() is self.meeting_page and self.ready and not self.devices_requested:
-                self.refresh_devices()
+        self.ensure_devices()
+
+    def hide_capture(self) -> None:
+        self.meeting_stop = None
+        self.meeting_started = None
+        self.meeting_time.clear()
+        for widget in (self.meeting_time, self.mic_level, self.output_level):
+            widget.hide()
+        self.mic_level.setValue(0)
+        self.output_level.setValue(0)
 
     def finish_meeting(self, event: str, operation: str, result) -> None:
-        self.meeting_started = None
-        self.meeting_stop = None
-        for widget in (self.meeting_time, self.meeting_progress, self.mic_level, self.output_level):
-            widget.hide()
+        self.hide_capture()
+        self.meeting_progress.hide()
         if event == "error":
             self.meeting_error = str(result)
             self.meeting_details.show()
@@ -933,11 +964,17 @@ class DictatorWindow(QMainWindow):
                 self.meeting_error = result.warning
                 self.meeting_details.show()
                 notice = "Встреча сохранена частично"
-            if self.pages.currentWidget() is self.meeting_page:
-                self.open_record(result.record.id)
-                self.detail_notice.setText(notice)
         else:
             notice = "Запись не содержит аудио"
+        if isinstance(result, MeetingResult) and self.pages.currentWidget() is self.meeting_page:
+            self.open_record(result.record.id)
+            self.detail_notice.setText(notice)
+        elif (self.meeting_saved is not None and self.selected == self.meeting_saved.id
+                and self.pages.currentWidget() is self.detail_page):
+            # The user can edit the note while speech recognition runs.
+            self.display_transcript(self.meeting_saved)
+            self.detail_notice.setText(notice)
+        self.meeting_saved = None
         self.meeting_stage.setText(notice)
 
     def show_error(self) -> None:
@@ -971,8 +1008,12 @@ class DictatorWindow(QMainWindow):
             if not self.closing and QMessageBox.question(
                 self, "Выход", "Прервать текущую операцию и закрыть Dictator?",
             ) == QMessageBox.StandardButton.Yes:
-                self.closing = True
-                self.cancel()
+                # The worker may finish while the confirmation dialog runs its event loop.
+                if self.task is None:
+                    event.accept()
+                else:
+                    self.closing = True
+                    self.cancel()
 
 
 def main() -> None:

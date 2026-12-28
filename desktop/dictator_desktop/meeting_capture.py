@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import queue
 import sys
 import threading
@@ -20,6 +21,11 @@ def emit(**event) -> None:
     print(json.dumps(event), flush=True)
 
 
+def windows_device_id(device) -> str:
+    # PortAudio can reuse an index for another endpoint after a hotplug.
+    return f"{device['index']}:{device['name']}"
+
+
 def windows_devices(audio):
     import pyaudiowpatch as pyaudio
 
@@ -36,14 +42,16 @@ def windows_devices(audio):
     ]
     speakers = list(audio.get_loopback_device_info_generator())
     try:
-        default_output = audio.get_default_wasapi_loopback()["index"]
+        default_output = windows_device_id(audio.get_default_wasapi_loopback())
     except (OSError, LookupError, ValueError):
         default_output = None
     data = {
-        "microphones": [[str(d["index"]), d["name"]] for d in microphones],
-        "outputs": [[str(d["index"]), d["name"].removesuffix(" [Loopback]")] for d in speakers],
-        "default_microphone": str(api["defaultInputDevice"]),
-        "default_output": str(default_output),
+        "microphones": [[windows_device_id(d), d["name"]] for d in microphones],
+        "outputs": [[windows_device_id(d), d["name"].removesuffix(" [Loopback]")] for d in speakers],
+        "default_microphone": next(
+            (windows_device_id(d) for d in microphones if d["index"] == api["defaultInputDevice"]), None
+        ),
+        "default_output": default_output,
     }
     return data, microphones, speakers
 
@@ -101,7 +109,8 @@ class Track:
 
 def stop_on_eof(stop: threading.Event) -> None:
     # The parent closes stdin when the user stops, or automatically if the parent exits.
-    sys.stdin.buffer.read(1)
+    # Avoid holding Python's buffered stdin lock if the worker exits on a device error.
+    os.read(sys.stdin.fileno(), 1)
     stop.set()
 
 
@@ -118,8 +127,8 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
             audio = stack.enter_context(pyaudio.PyAudio())
             _, microphones, speakers = windows_devices(audio)
             devices = [
-                next((d for d in microphones if str(d["index"]) == microphone), None),
-                next((d for d in speakers if str(d["index"]) == speaker), None),
+                next((d for d in microphones if windows_device_id(d) == microphone), None),
+                next((d for d in speakers if windows_device_id(d) == speaker), None),
             ]
             if not all(devices):
                 raise RuntimeError("Выбранное устройство отключилось. Обновите список устройств.")
@@ -203,9 +212,7 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
             try:
                 index, samples, when = audio_blocks.get(timeout=0.1)
             except queue.Empty:
-                if streams and not all(stream.is_active() for stream in streams):
-                    failures.put("Одно из звуковых устройств отключилось.")
-                    stop.set()
+                pass
             else:
                 if samples.shape[1] > 1:
                     mono = samples.mean(axis=1).astype("<i2")
@@ -214,6 +221,10 @@ def capture(directory: Path, microphone: str, speaker: str) -> None:
                 tracks[index].write(mono, when)
             now = time.monotonic()
             if now >= next_report:
+                # The other stream can keep the queue busy after one device disconnects.
+                if streams and not all(stream.is_active() for stream in streams) and not stop.is_set():
+                    failures.put("Одно из звуковых устройств отключилось.")
+                    stop.set()
                 emit(levels=[track.peak if now - track.last_packet < 0.4 else 0 for track in tracks])
                 next_report = now + 0.1
         if not failures.empty():

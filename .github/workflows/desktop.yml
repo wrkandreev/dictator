@@ -45,6 +45,11 @@ jobs:
             libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0
       - name: Build Dictator
         run: python desktop/build.py
+      - name: Test meeting history and UI
+        working-directory: desktop
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ./.build-venv/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}/python -X utf8 -m unittest discover -s tests -v
       - name: Verify native startup and video transcription
         if: runner.os != 'Linux'
         run: python -X utf8 desktop/verify.py "${{ matrix.executable }}"

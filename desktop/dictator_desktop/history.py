@@ -1,4 +1,5 @@
 import re
+import shutil
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -64,21 +65,16 @@ class History:
         identifier = uuid4().hex
         filename = f"{now:%Y-%m-%d_%H-%M-%S}_{source.stem[:64]}_{identifier[:8]}.txt"
         recording = Recording(identifier, source.name, now.isoformat(), filename, "")
-        destination = self.transcripts / filename
-
-        with tempfile.TemporaryDirectory(dir=self.transcripts) as directory:
-            temporary = Path(directory) / "transcript.txt"
-            temporary.write_bytes(draft.read_bytes())
-            temporary.replace(destination)
-            try:
-                with closing(sqlite3.connect(self.database)) as db, db:
-                    db.execute("""
-                        INSERT INTO recordings (id, source_name, created_at, transcript_name, note)
-                        VALUES (?, ?, ?, ?, '')
-                    """, (identifier, source.name, recording.created_at, filename))
-            except sqlite3.Error:
-                destination.unlink(missing_ok=True)
-                raise
+        self._write_transcript(recording, draft)
+        try:
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("""
+                    INSERT INTO recordings (id, source_name, created_at, transcript_name, note)
+                    VALUES (?, ?, ?, ?, '')
+                """, (identifier, source.name, recording.created_at, filename))
+        except sqlite3.Error:
+            (self.transcripts / filename).unlink(missing_ok=True)
+            raise
         return recording
 
     def save_meeting(self, identifier: str, started_at: datetime, audio: Path) -> Recording:
@@ -113,9 +109,21 @@ class History:
         return record
 
     def save_transcript(self, record: Recording, draft: Path) -> None:
+        # Serialize publication with delete(), including the final file rename.
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            exists = db.execute(
+                "SELECT 1 FROM recordings WHERE id = ? AND transcript_name = ?",
+                (record.id, record.transcript_name),
+            ).fetchone()
+            if not exists:
+                raise ValueError("Запись уже удалена из истории.")
+            self._write_transcript(record, draft)
+
+    def _write_transcript(self, record: Recording, draft: Path) -> None:
         with tempfile.TemporaryDirectory(dir=self.transcripts) as directory:
             temporary = Path(directory) / "transcript.txt"
-            temporary.write_bytes(draft.read_bytes())
+            shutil.copyfile(draft, temporary)
             temporary.replace(self.transcripts / record.transcript_name)
 
     def save_note(self, identifier: str, note: str) -> None:

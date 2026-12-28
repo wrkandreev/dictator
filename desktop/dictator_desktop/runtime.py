@@ -12,7 +12,8 @@ import tempfile
 import threading
 import urllib.request
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -310,20 +311,34 @@ class Runtime:
             temporary.unlink(missing_ok=True)
 
     def transcribe(self, source: Path, history: History, task: Task, progress: Progress) -> Recording | None:
-        if self.ffmpeg is None:
-            raise RuntimeError("Сначала подготовьте приложение.")
         source = source.resolve(strict=True)
         if not source.is_file():
             raise ValueError("Выберите видеофайл.")
+        progress("Извлечение аудио из видео", None)
+        with self.transcript_draft(source, task, progress) as draft:
+            return history.save(source, draft) if draft is not None else None
+
+    def transcribe_meeting(self, record: Recording, history: History, task: Task, progress: Progress) -> MeetingResult:
+        progress("Подготовка аудиозаписи", None)
+        with self.transcript_draft(history.audio / record.audio_name, task, progress) as draft:
+            if draft is not None:
+                history.save_transcript(record, draft)
+        return MeetingResult(record)
+
+    @contextmanager
+    def transcript_draft(self, source: Path, task: Task, progress: Progress) -> Iterator[Path | None]:
+        if self.ffmpeg is None:
+            raise RuntimeError("Сначала подготовьте приложение.")
         with tempfile.TemporaryDirectory(prefix="audio-", dir=self.tools) as directory:
             audio = Path(directory) / "audio.wav"
             transcript = Path(directory) / "transcript.txt"
-            progress("Извлечение аудио из видео", None)
             self.normalize_audio(source, audio, task)
-            if not self.recognize_audio(audio, transcript, task, progress):
-                return None
-            progress("Сохранение стенограммы", None)
-            return history.save(source, transcript)
+            if self.recognize_audio(audio, transcript, task, progress):
+                progress("Сохранение стенограммы", None)
+                task.check()
+                yield transcript
+            else:
+                yield None
 
     def normalize_audio(self, source: Path, audio: Path, task: Task) -> None:
         try:
@@ -415,8 +430,8 @@ class Runtime:
         if len(tracks) == 2:
             command.extend([
                 "-filter_complex",
-                "[0:a]aresample=48000[mic];[1:a]aresample=48000[output];"
-                "[mic][output]amix=inputs=2:duration=longest:dropout_transition=0",
+                ("[0:a]aresample=48000[mic];[1:a]aresample=48000[output];"
+                 "[mic][output]amix=inputs=2:duration=longest:dropout_transition=0"),
             ])
         task.run([*command, "-ar", "48000", "-ac", "1", "-c:a", "flac", str(audio)], self.env)
         record = history.save_meeting(UUID(session["id"]).hex, datetime.fromisoformat(session["started_at"]), audio)
@@ -425,14 +440,3 @@ class Runtime:
             (directory / name).unlink(missing_ok=True)
         self.transcribe_meeting(record, history, task, progress)
         return MeetingResult(record, warning)
-
-    def transcribe_meeting(self, record: Recording, history: History, task: Task, progress: Progress) -> MeetingResult:
-        with tempfile.TemporaryDirectory(prefix="audio-", dir=self.tools) as directory:
-            output = Path(directory) / "audio.wav"
-            transcript = Path(directory) / "transcript.txt"
-            progress("Подготовка аудиозаписи", None)
-            self.normalize_audio(history.audio / record.audio_name, output, task)
-            if self.recognize_audio(output, transcript, task, progress):
-                progress("Сохранение стенограммы", None)
-                history.save_transcript(record, transcript)
-        return MeetingResult(record)
