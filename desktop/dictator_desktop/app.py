@@ -84,6 +84,7 @@ class DictatorWindow(QMainWindow):
         self.error = ""
         self.records: dict[str, Recording] = {}
         self.selected: str | None = None
+        self.transcript_text = ""
 
         self.setWindowTitle("Dictator")
         self.setWindowIcon(icon("brand"))
@@ -293,7 +294,12 @@ class DictatorWindow(QMainWindow):
         reader = QFrame()
         reader.setObjectName("surface")
         reader_layout = column(reader, (21, 17, 15, 16), 13)
-        reader_layout.addWidget(label("Стенограмма", "sectionTitle"))
+        reader_header = QHBoxLayout()
+        reader_header.addWidget(label("Стенограмма", "sectionTitle"), 1)
+        self.copy_text_button = button("Скопировать текст", self.copy_text, glyph="copy")
+        self.copy_text_button.setEnabled(False)
+        reader_header.addWidget(self.copy_text_button)
+        reader_layout.addLayout(reader_header)
         self.transcript = QTextBrowser()
         self.transcript.setAccessibleName("Текст стенограммы")
         self.transcript.document().setDocumentMargin(0)
@@ -355,12 +361,15 @@ class DictatorWindow(QMainWindow):
         self.detail_notice.clear()
         path = self.history.transcripts / record.transcript_name
         try:
-            text = path.read_text(encoding="utf-8-sig")
-            self.transcript.setHtml(transcript_html(text))
-            self.copy_button.setEnabled(True)
+            self.transcript_text = path.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError):
+            self.transcript_text = ""
             self.transcript.setPlainText("Не удалось открыть TXT. Проверьте папку стенограмм.")
             self.copy_button.setEnabled(False)
+        else:
+            self.transcript.setHtml(transcript_html(self.transcript_text))
+            self.copy_button.setEnabled(True)
+        self.copy_text_button.setEnabled(bool(self.transcript_text))
         self.note.setPlainText(record.note)
         self.note_changed()
         self.navigate(self.detail_page)
@@ -397,6 +406,11 @@ class DictatorWindow(QMainWindow):
             return
         QApplication.clipboard().setText(str(path))
         self.detail_notice.setText("Путь к TXT скопирован")
+
+    def copy_text(self) -> None:
+        if self.transcript_text:
+            QApplication.clipboard().setText(self.transcript_text)
+            self.detail_notice.setText("Текст стенограммы скопирован")
 
     def open_folder(self) -> None:
         try:
