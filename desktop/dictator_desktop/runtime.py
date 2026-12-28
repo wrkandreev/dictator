@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from dictator_desktop.glossary import DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, combine_glossaries, read_glossary
 from dictator_desktop.history import History, Recording
 
 
@@ -181,6 +182,7 @@ class Runtime:
         self.setup_error = self.tools / "setup-error.txt"
         self.worker = Path(__file__).with_name("recognizer.py")
         self.capture_worker = Path(__file__).with_name("meeting_capture.py")
+        self.glossary_options = (True, True, frozenset())
         self.pending_meeting = data_dir / "PendingMeeting"
         self.python = self.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         self.ffmpeg: Path | None = None
@@ -375,9 +377,22 @@ class Runtime:
                 progress("Распознавание речи", value)
 
         progress("Распознавание речи", 0)
-        task.run([
+        default_enabled, custom_enabled, disabled_terms = self.glossary_options
+        default = [
+            entry for entry in read_glossary(DEFAULT_IT_GLOSSARY) if entry["term"] not in disabled_terms
+        ] if default_enabled else []
+        custom = read_glossary(self.data_dir / GLOSSARY_FILENAME) if custom_enabled else []
+        terms = combine_glossaries(default, custom)
+        command = [
             str(self.python), str(self.worker), str(self.models), "--audio", str(audio), "--output", str(transcript),
-        ], self.env, read_progress)
+        ]
+        if terms:
+            with tempfile.TemporaryDirectory(prefix="glossary-", dir=self.tools) as directory:
+                snapshot = Path(directory) / GLOSSARY_FILENAME
+                snapshot.write_text(json.dumps({"version": 1, "name": "Dictator", "terms": terms}), encoding="utf-8")
+                task.run([*command, "--glossary", str(snapshot)], self.env, read_progress)
+        else:
+            task.run(command, self.env, read_progress)
         task.check()
         return transcript.stat().st_size != 0
 

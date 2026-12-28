@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
+from dictator_desktop.glossary import GLOSSARY_FILENAME
 from dictator_desktop.history import History, flac_duration, search_terms
 from dictator_desktop.runtime import Runtime, Task
 
@@ -74,6 +75,20 @@ def main(executable: Path) -> None:
         transcript_path = history.transcripts / record.transcript_name
         transcript = transcript_path.read_text(encoding="utf-8-sig")
         assert re.search(r"^\[\d+:\d\d:\d\d – \d+:\d\d:\d\d\] .*?[а-яё]", transcript, re.I | re.M)
+        spoken_term = re.search(r"[а-яё]{5,}", transcript, re.IGNORECASE)
+        assert spoken_term is not None, "Test speech did not contain a term for the glossary check"
+        glossary = data_dir / GLOSSARY_FILENAME
+        glossary.write_text(json.dumps({
+            "version": 1,
+            "name": "Проверка словаря",
+            "terms": [{"term": "DictatorTestTerm", "variants": [spoken_term[0]]}],
+        }), encoding="utf-8")
+        corrected = runtime.transcribe(video, history, task, progress)
+        assert corrected is not None
+        corrected_text = (history.transcripts / corrected.transcript_name).read_text(encoding="utf-8-sig")
+        assert "DictatorTestTerm" in corrected_text, "The bundled worker did not apply the glossary"
+        history.delete(corrected.id)
+        glossary.unlink()
         history.save_note(record.id, "Проверка истории")
         assert any(item.id == record.id and item.note == "Проверка истории" for item in History(data_dir).list())
 

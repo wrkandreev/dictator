@@ -5,6 +5,11 @@ import json
 import wave
 from pathlib import Path
 
+if __package__:
+    from .glossary import GlossaryFormatError, GlossaryMatcher, parse_glossary
+else:
+    from glossary import GlossaryFormatError, GlossaryMatcher, parse_glossary
+
 
 SAMPLE_RATE = 16_000
 BLOCK_FRAMES = SAMPLE_RATE * 300
@@ -37,9 +42,12 @@ def timestamp(seconds: float) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
-def transcribe(model, audio_path: Path, transcript_path: Path) -> None:
+def transcribe(model, audio_path: Path, transcript_path: Path, glossary: GlossaryMatcher | None = None) -> None:
     import numpy as np
 
+    use_confidence = glossary is not None and glossary.uses_token_confidence
+    if use_confidence:
+        model = model.with_timestamps()
     with (
         wave.open(str(audio_path), "rb") as audio,
         transcript_path.open("w", encoding="utf-8-sig", newline="\r\n") as transcript,
@@ -59,7 +67,13 @@ def transcribe(model, audio_path: Path, transcript_path: Path) -> None:
                         if frames_read < restart < block_end:
                             audio.setpos(restart)
                             break
-                    text = segment.text.strip()
+                    text = segment.text
+                    if glossary is not None:
+                        text = (
+                            glossary.apply(text, segment.tokens, segment.logprobs)
+                            if use_confidence else glossary.apply(text)
+                        )
+                    text = text.strip()
                     if text:
                         start = timestamp(offset + segment.start)
                         end = timestamp(offset + segment.end)
@@ -80,12 +94,22 @@ def main() -> None:
     parser.add_argument("models", type=Path)
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--glossary", type=Path)
     args = parser.parse_args()
     if (args.audio is None) != (args.output is None):
         parser.error("--audio and --output must be used together")
     model = load_models(args.models)
     if args.audio is not None:
-        transcribe(model, args.audio, args.output)
+        glossary = None
+        if args.glossary is not None:
+            try:
+                _, terms = parse_glossary(args.glossary.read_bytes())
+            except (OSError, GlossaryFormatError):
+                # The optional local glossary may be absent, removed, or edited externally.
+                pass
+            else:
+                glossary = GlossaryMatcher(terms)
+        transcribe(model, args.audio, args.output, glossary)
 
 
 if __name__ == "__main__":

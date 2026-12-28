@@ -10,11 +10,16 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from dictator_desktop.glossary import (
+    AGENT_PROMPT, DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
+    import_glossary, read_glossary,
+)
 from dictator_desktop.history import History, Recording, flac_duration, search_terms
 from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
 from dictator_desktop.ui import ACCENT, INK, STYLE, DeviceChoice, DropArea, HistoryRow, icon
@@ -85,6 +90,7 @@ class DictatorWindow(QMainWindow):
         super().__init__()
         self.history = History(data_dir)
         self.runtime = Runtime(data_dir)
+        self.glossary_path = data_dir / GLOSSARY_FILENAME
         self.events = queue.Queue()
         self.task: Task | None = None
         self.operation = ""
@@ -139,8 +145,9 @@ class DictatorWindow(QMainWindow):
         self.upload_page = self.build_upload()
         self.settings_page = self.build_settings() if self.nav_settings is not None else None
         self.history_page = self.build_history()
+        self.glossary_page = self.build_glossary()
         self.detail_page = self.build_detail()
-        for page in (self.upload_page, self.settings_page, self.history_page, self.detail_page):
+        for page in (self.upload_page, self.settings_page, self.history_page, self.glossary_page, self.detail_page):
             if page is not None:
                 self.pages.addWidget(page)
         row.addWidget(self.pages, 1)
@@ -172,7 +179,8 @@ class DictatorWindow(QMainWindow):
             if sys.platform in {"win32", "linux"} else None
         )
         self.nav_history = button("История", lambda: self.navigate(self.history_page), "nav", "history")
-        for item in (self.nav_upload, self.nav_history, self.nav_settings):
+        self.nav_glossary = button("Словарь", lambda: self.navigate(self.glossary_page), "nav", "book")
+        for item in (self.nav_upload, self.nav_history, self.nav_glossary, self.nav_settings):
             if item is not None:
                 item.setCheckable(True)
                 layout.addWidget(item)
@@ -363,6 +371,202 @@ class DictatorWindow(QMainWindow):
         controls.addStretch()
         return page
 
+    def build_glossary(self) -> QWidget:
+        page = QWidget()
+        layout = column(page, (38, 34, 38, 24), 19)
+        layout.addWidget(label("Словарь", "pageTitle"))
+
+        card = QFrame()
+        card.setObjectName("surface")
+        dictionaries = column(card, (22, 14, 22, 14), 11)
+        default_row = QHBoxLayout()
+        default_info = QWidget()
+        default_summary = column(default_info, (0, 0, 0, 0), 4)
+        default_summary.addWidget(label("Встроенный IT-словарь", "sectionTitle"))
+        self.default_glossary_status = label(style="small", muted=True)
+        default_summary.addWidget(self.default_glossary_status)
+        default_row.addWidget(default_info, 1)
+        self.default_glossary_enabled = QCheckBox("Использовать")
+        self.default_glossary_enabled.setAccessibleName("Использовать встроенный IT-словарь")
+        default_row.addWidget(self.default_glossary_enabled)
+        self.default_glossary_terms = button("Термины", self.choose_default_terms)
+        default_row.addWidget(self.default_glossary_terms)
+        dictionaries.addLayout(default_row)
+        divider = QFrame()
+        divider.setObjectName("dictionaryDivider")
+        divider.setFixedHeight(1)
+        dictionaries.addWidget(divider)
+
+        custom_header = QHBoxLayout()
+        self.glossary_name = label(style="sectionTitle")
+        self.glossary_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        custom_header.addWidget(self.glossary_name, 1)
+        self.custom_glossary_enabled = QCheckBox("Использовать")
+        self.custom_glossary_enabled.setAccessibleName("Использовать загруженный словарь")
+        custom_header.addWidget(self.custom_glossary_enabled)
+        dictionaries.addLayout(custom_header)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.glossary_status = label(style="small", muted=True)
+        self.glossary_status.setWordWrap(True)
+        row.addWidget(self.glossary_status, 1)
+        self.glossary_load = button("Загрузить JSON", self.choose_glossary, "primary", "upload")
+        self.glossary_delete = button("Удалить", self.delete_glossary, "danger", "trash")
+        row.addWidget(self.glossary_load)
+        row.addWidget(self.glossary_delete)
+        dictionaries.addLayout(row)
+        layout.addWidget(card)
+
+        for checkbox, key in (
+            (self.default_glossary_enabled, "glossary/defaultEnabled"),
+            (self.custom_glossary_enabled, "glossary/customEnabled"),
+        ):
+            checkbox.setChecked(self.settings.value(key, True, type=bool))
+            checkbox.toggled.connect(lambda enabled, setting=key: self.set_glossary_enabled(setting, enabled))
+
+        guide = QFrame()
+        guide.setObjectName("surface")
+        instructions = column(guide, (22, 16, 22, 16), 10)
+        instructions.addWidget(label("Как подготовить словарь", "sectionTitle"))
+        for step in (
+            "1. Вставьте промпт в чат с агентом, у которого есть доступ к вашей Wiki.",
+            "2. Подставьте ссылку на нужный раздел и попросите агента собрать JSON.",
+            "3. Скачайте JSON или сохраните ответ агента в файл .json. Загрузите файл здесь.",
+        ):
+            line = label(step, muted=True)
+            line.setWordWrap(True)
+            instructions.addWidget(line)
+        prompt_header = QHBoxLayout()
+        prompt_header.addWidget(label("Промпт для агента", "sectionTitle"), 1)
+        self.glossary_copy = button("Скопировать промпт", self.copy_glossary_prompt, glyph="copy")
+        self.glossary_copy.setMinimumWidth(self.glossary_copy.sizeHint().width())
+        prompt_header.addWidget(self.glossary_copy)
+        instructions.addLayout(prompt_header)
+        self.glossary_prompt = QPlainTextEdit(AGENT_PROMPT)
+        self.glossary_prompt.setReadOnly(True)
+        self.glossary_prompt.setAccessibleName("Промпт для агента")
+        self.glossary_prompt.setMinimumHeight(96)
+        instructions.addWidget(self.glossary_prompt, 1)
+        layout.addWidget(guide, 1)
+        notice = label("Словарь применяется на компьютере при каждой новой расшифровке.", "small", True)
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+        self.refresh_glossary()
+        self.update_glossary_options()
+        return page
+
+    def refresh_glossary(self) -> None:
+        exists = True
+        valid = False
+        try:
+            name, count = glossary_summary(self.glossary_path.read_bytes())
+        except FileNotFoundError:
+            exists = False
+            name, status = "Словарь не загружен", "Формат файла — JSON в UTF-8."
+        except (OSError, GlossaryFormatError):
+            name, status = "Не удалось прочитать словарь", "Загрузите исправленный JSON или удалите эту копию."
+        else:
+            status = f"Терминов в словаре — {count}"
+            valid = True
+        self.glossary_name.setText(name[:76] + ("…" if len(name) > 76 else ""))
+        self.glossary_name.setToolTip(escape(name))
+        self.glossary_status.setText(status)
+        self.glossary_load.setText("Заменить JSON" if exists else "Загрузить JSON")
+        self.glossary_delete.setVisible(exists)
+        self.custom_glossary_enabled.setVisible(valid)
+
+    def set_glossary_enabled(self, key: str, enabled: bool) -> None:
+        self.settings.setValue(key, enabled)
+        self.update_glossary_options()
+
+    def update_glossary_options(self) -> None:
+        disabled = frozenset(self.settings.value("glossary/disabledITTerms", [], type=list))
+        built_in = read_glossary(DEFAULT_IT_GLOSSARY)
+        self.runtime.glossary_options = (
+            self.default_glossary_enabled.isChecked(), self.custom_glossary_enabled.isChecked(), disabled,
+        )
+        self.default_glossary_terms.setEnabled(bool(built_in))
+        count = sum(entry["term"] not in disabled for entry in built_in)
+        if built_in:
+            self.default_glossary_status.setText(f"Выбрано терминов — {count} из {len(built_in)}")
+        else:
+            self.default_glossary_status.setText("Словарь недоступен")
+
+    def choose_default_terms(self) -> None:
+        entries = read_glossary(DEFAULT_IT_GLOSSARY)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Термины IT-словаря")
+        dialog.resize(520, 540)
+        layout = column(dialog, (20, 20, 20, 20), 12)
+        search = QLineEdit()
+        search.setObjectName("historySearch")
+        search.setPlaceholderText("Поиск по термину и вариантам")
+        search.setAccessibleName("Поиск по терминам IT-словаря")
+        layout.addWidget(search)
+        terms = QListWidget()
+        terms.setAccessibleName("Термины IT-словаря")
+        layout.addWidget(terms)
+        disabled = self.runtime.glossary_options[2]
+        for entry in entries:
+            name = entry["term"]
+            item = QListWidgetItem(name, terms)
+            item.setCheckState(Qt.CheckState.Unchecked if name in disabled else Qt.CheckState.Checked)
+            aliases = ", ".join(entry.get("variants", []))
+            item.setToolTip(escape(aliases))
+            item.setData(Qt.ItemDataRole.UserRole, f"{name} {aliases}".casefold().replace("ё", "е"))
+
+        def filter_terms(query: str) -> None:
+            needles = search_terms(query)
+            for index in range(terms.count()):
+                item = terms.item(index)
+                item.setHidden(not all(needle in item.data(Qt.ItemDataRole.UserRole) for needle in needles))
+
+        search.textChanged.connect(filter_terms)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            disabled = {
+                item.text() for i in range(terms.count())
+                if (item := terms.item(i)).checkState() == Qt.CheckState.Unchecked
+            }
+            self.settings.setValue("glossary/disabledITTerms", sorted(disabled))
+            self.update_glossary_options()
+        dialog.deleteLater()
+
+    def choose_glossary(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Выберите словарь", "", "Словарь JSON (*.json)")
+        if not filename:
+            return
+        try:
+            import_glossary(Path(filename), self.glossary_path)
+        except (OSError, GlossaryFormatError) as error:
+            QMessageBox.warning(self, "Не удалось загрузить словарь", str(error))
+            return
+        self.refresh_glossary()
+
+    def delete_glossary(self) -> None:
+        if QMessageBox.question(
+            self, "Удаление словаря", "Удалить словарь из Dictator?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.glossary_path.unlink(missing_ok=True)
+        except OSError as error:
+            QMessageBox.warning(self, "Не удалось удалить словарь", str(error))
+            return
+        self.refresh_glossary()
+
+    def copy_glossary_prompt(self) -> None:
+        QApplication.clipboard().setText(AGENT_PROMPT)
+        self.glossary_copy.setText("Промпт скопирован")
+        QTimer.singleShot(2500, self.glossary_copy, lambda: self.glossary_copy.setText("Скопировать промпт"))
+
     def build_history(self) -> QWidget:
         page = QWidget()
         layout = column(page, (38, 34, 38, 24), 19)
@@ -484,6 +688,7 @@ class DictatorWindow(QMainWindow):
         self.pages.setCurrentWidget(page)
         self.nav_upload.setChecked(page is self.upload_page)
         self.nav_history.setChecked(page in (self.history_page, self.detail_page))
+        self.nav_glossary.setChecked(page is self.glossary_page)
         if self.nav_settings is not None:
             self.nav_settings.setChecked(page is self.settings_page)
         self.rail_activity.setVisible(self.task is not None and page is not self.upload_page)

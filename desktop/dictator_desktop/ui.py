@@ -24,6 +24,7 @@ QLabel#railActivity { color: #cfdfd7; font-size: 12px; }
 QLabel#recordingTime { font-family: "Consolas", "DejaVu Sans Mono", monospace; font-size: 58px; font-weight: 600; }
 QLabel#liveStatus { color: #bc343e; font-size: 16px; font-weight: 600; }
 QFrame#railRule { background: #3a5047; }
+QFrame#dictionaryDivider { background: #dce5e0; }
 QFrame#brandMark { background: #365b4e; border-radius: 9px; }
 QFrame#surface { background: white; border: 1px solid #dce5e0; border-radius: 14px; }
 QFrame#upload { background: white; border: 1px dashed #a8bdb2; border-radius: 16px; }
@@ -105,6 +106,8 @@ STROKES = {
     "add": (((5, 12), (19, 12)), ((12, 5), (12, 19))),
     "history": (((6, 4), (19, 4), (19, 20), (6, 20), (6, 4)), ((9, 9), (16, 9)), ((9, 14), (16, 14))),
     "folder": (((3, 6), (9, 6), (11, 8), (21, 8), (21, 19), (3, 19), (3, 6)),),
+    "book": (((12, 6), (8, 4), (3, 4), (3, 18), (8, 18), (12, 20),
+              (16, 18), (21, 18), (21, 4), (16, 4), (12, 6), (12, 20)),),
     "microphone": (((9, 5), (10, 4), (14, 4), (15, 5), (15, 13), (14, 14), (10, 14), (9, 13), (9, 5)),
                    ((6, 11), (6, 14), (8, 17), (12, 18), (16, 17), (18, 14), (18, 11)),
                    ((12, 18), (12, 21)), ((8, 21), (16, 21))),
