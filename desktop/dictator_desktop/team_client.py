@@ -1,6 +1,7 @@
 """The team connection, independent of recording and recognition tasks."""
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -248,7 +249,7 @@ class TeamClient(QObject):
                 self.accept_state(state)
                 self.busy = False
                 self.changed.emit()
-                if changed or self.cache.get("glossary") is None:
+                if changed or self.glossary_update_needed or (self.glossary_catalog is None and self.cache.get("glossary") is None):
                     self.update()
 
             self.request("GET", "state", accepted, base=base, token=token)
@@ -261,7 +262,30 @@ class TeamClient(QObject):
 
     @property
     def glossary(self):
+        catalog = self.glossary_catalog
+        if catalog is not None:
+            return next((row for row in catalog["glossaries"] if row["id"] == "tenzum"),
+                        {"revision": 0, "snapshot": {"terms": []}})
         return self.cache.get("glossary") or {"revision": 0, "snapshot": {"terms": []}}
+
+    @property
+    def glossary_catalog(self):
+        return self.cache.get("glossary_catalog") if not self.state or "glossary_catalog" in self.state else None
+
+    @property
+    def glossaries(self):
+        catalog = self.glossary_catalog
+        if catalog is not None:
+            return catalog["glossaries"]
+        legacy = self.glossary
+        return [dict(legacy, id="tenzum", name=legacy["snapshot"].get("name", "Тензум"))] if legacy["revision"] else []
+
+    @property
+    def glossary_update_needed(self):
+        if "glossary_catalog" in self.state:
+            catalog = self.glossary_catalog
+            return catalog is None or catalog["revision"] != self.state["glossary_catalog"]
+        return bool(self.state and self.state["glossary"]["revision"] != self.glossary["revision"])
 
     @property
     def directory(self):
@@ -270,7 +294,7 @@ class TeamClient(QObject):
     @property
     def updates(self):
         return bool(self.state and (
-            self.state["glossary"]["revision"] != self.glossary["revision"]
+            self.glossary_update_needed
             or self.state["directory"]["revision"] != self.directory["revision"]
         ))
 
@@ -324,20 +348,75 @@ class TeamClient(QObject):
         self.busy = True
         self.changed.emit()
 
-        def glossary_downloaded(value, *_):
-            snapshot = value["snapshot"]
-            if snapshot.get("version") != 1 or not isinstance(snapshot.get("terms"), list):
-                raise ValueError("Invalid glossary")
-            if snapshot["terms"]:
-                parse_glossary(json.dumps(snapshot, ensure_ascii=False).encode())
-            if type(value["revision"]) is not int or value["revision"] < 0:
-                raise ValueError("Invalid glossary revision")
-            value["updated"] = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
-            self.cache.put("glossary", value)
+        def finish():
             self.etag = ""
             self.refresh_directory(self.update_finished)
 
-        self.request("GET", "glossary", glossary_downloaded, token=self.token)
+        def glossary_downloaded(value, *_):
+            self.validate_glossary(value)
+            value["updated"] = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
+            self.cache.put("glossary", value)
+            finish()
+
+        if "glossary_catalog" in self.state:
+            self.download_glossary_catalog(finish)
+        else:
+            self.request("GET", "glossary", glossary_downloaded, token=self.token)
+
+    @staticmethod
+    def validate_glossary(value):
+        snapshot = value["snapshot"]
+        if snapshot.get("version") != 1 or not isinstance(snapshot.get("terms"), list):
+            raise ValueError("Invalid glossary")
+        if snapshot["terms"]:
+            parse_glossary(json.dumps(snapshot, ensure_ascii=False).encode())
+        if type(value["revision"]) is not int or value["revision"] < 0:
+            raise ValueError("Invalid glossary revision")
+
+    def download_glossary_catalog(self, finished):
+        cached = {item["id"]: item for item in self.glossaries}
+
+        def catalog_received(value, *_):
+            revision = value["revision"]
+            if type(revision) is not int or revision < 0 or not isinstance(value["glossaries"], list):
+                raise ValueError("Invalid glossary catalog")
+            entries = value["glossaries"]
+            seen = set()
+            for item in entries:
+                key = item["id"]
+                if (not re.fullmatch(r"[a-z0-9-]{1,40}", key) or key in seen or not isinstance(item["name"], str)
+                        or type(item["revision"]) is not int or not 0 < item["revision"] <= revision
+                        or type(item["term_count"]) is not int or not 0 <= item["term_count"] <= 10_000):
+                    raise ValueError("Invalid glossary catalog item")
+                seen.add(key)
+            remaining = iter(entries)
+            downloaded = []
+
+            def advance():
+                for item in remaining:
+                    key, version = item["id"], item["revision"]
+                    prior = cached.get(key)
+                    if prior and prior["revision"] == version and prior["name"] == item["name"]:
+                        downloaded.append(prior)
+                        continue
+
+                    def received(data, *_):
+                        self.validate_glossary(data)
+                        snapshot = data["snapshot"]
+                        if (data["revision"] != version or snapshot["name"] != item["name"]
+                                or len(snapshot["terms"]) != item["term_count"]):
+                            raise ValueError("Invalid glossary catalog snapshot")
+                        downloaded.append(dict(item, snapshot=snapshot))
+                        advance()
+
+                    self.request("GET", f"glossaries/{key}/{version}", received, token=self.token)
+                    return
+                self.cache.put("glossary_catalog", {"revision": revision, "glossaries": downloaded})
+                finished()
+
+            advance()
+
+        self.request("GET", "glossaries", catalog_received, token=self.token)
 
     def refresh_directory(self, done=None):
         current = self.directory

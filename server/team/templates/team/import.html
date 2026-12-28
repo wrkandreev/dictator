@@ -1,9 +1,10 @@
 {% extends "admin/base_site.html" %}
 {% block content %}
-<h1>Импорт словаря Тензум</h1>
+<h1>Импорт словаря</h1>
 <form method="post" enctype="multipart/form-data">
   {% csrf_token %}
   {{ form.as_p }}
+  <p>Если словаря с указанным в JSON названием ещё нет, будет создан отдельный словарь.</p>
   <input type="submit" value="Проверить и сравнить">
 </form>
 {% endblock %}

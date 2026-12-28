@@ -27,6 +27,7 @@ from .models import (
     Company,
     Contact,
     Device,
+    Glossary,
     GlossaryRevision,
     Proposal,
     Submission,
@@ -40,6 +41,7 @@ from .operations import (
     clean_glossary,
     company_data,
     contact_data,
+    default_glossary,
     directory_event,
     directory_view,
     glossary_at,
@@ -178,23 +180,19 @@ class StateView(TeamView):
         state = locked_state()
         user = User.objects.get(pk=request.user.pk)
         previous = nonnegative(request.query_params, "glossary", 0)
-        known = previous == 0 or previous == state.glossary_revision or (
-            previous < state.glossary_revision and previous > 0
-        )
-        if known:
-            try:
-                diff = glossary_diff(glossary_at(previous), glossary_at(state.glossary_revision))
-            except GlossaryRevision.DoesNotExist:
-                # The client may have restored a local snapshot from another installation.
-                diff = {}
-        else:
-            diff = {}
+        glossary = default_glossary()
+        diff = {}
+        if previous != glossary.revision and (previous == 0 or GlossaryRevision.objects.filter(
+            glossary=glossary, revision=previous,
+        ).exists()):
+            diff = glossary_diff(glossary_at(previous), glossary_at(glossary.revision))
         directory = directory_view(user, nonnegative(request.query_params, "directory"),
                                    nonnegative(request.query_params, "access"))
         return conditional(request, {
             "team_id": str(state.instance_id), "team_name": "Тензум", "user_id": str(user.pk),
             "username": user.get_username(), "access_revision": user.access_revision,
-            "glossary": {"revision": state.glossary_revision,
+            "glossary_catalog": state.glossary_revision,
+            "glossary": {"revision": glossary.revision,
                          "changed_terms": sum(len(diff.get(k, [])) for k in ("added", "removed", "changed")),
                          "added": len(diff.get("added", [])), "changed": len(diff.get("changed", [])),
                          "removed": len(diff.get("removed", []))},
@@ -208,9 +206,28 @@ class GlossaryView(TeamView):
     @extend_schema(responses={200: schema.Glossary, 304: None})
     @transaction.atomic
     def get(self, request):
+        locked_state()
+        revision = default_glossary().revision
+        return conditional(request, {"revision": revision, "snapshot": glossary_at(revision)})
+
+
+class GlossaryCatalogView(TeamView):
+    @extend_schema(responses={200: schema.GlossaryCatalog, 304: None})
+    @transaction.atomic
+    def get(self, request):
         state = locked_state()
-        return conditional(request, {"revision": state.glossary_revision,
-                                     "snapshot": glossary_at(state.glossary_revision)})
+        dictionaries = Glossary.objects.filter(revision__gt=0)
+        return conditional(request, {"revision": state.glossary_revision, "glossaries": [
+            {"id": item.id, "name": item.name, "revision": item.revision, "term_count": item.term_count}
+            for item in dictionaries
+        ]})
+
+
+class GlossaryVersionView(TeamView):
+    @extend_schema(responses={200: schema.Glossary, 304: None})
+    def get(self, request, glossary, revision):
+        version = get_object_or_404(GlossaryRevision, glossary_id=glossary, revision=revision)
+        return conditional(request, {"revision": version.revision, "snapshot": version.snapshot})
 
 
 class DirectoryView(TeamView):

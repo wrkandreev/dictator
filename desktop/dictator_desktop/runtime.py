@@ -248,6 +248,7 @@ class Runtime:
         self.voice_options = (False, "mic", False)
         self.glossary_options = (True, True, frozenset())
         self.team_glossary = (0, [])
+        self.server_it_terms = None
         self.pending_meeting = data_dir / "PendingMeeting"
         self.python = self.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         self.ffmpeg: Path | None = None
@@ -639,10 +640,13 @@ class Runtime:
     def glossary_terms(self, team: list | None = None) -> list:
         default_enabled, custom_enabled, disabled_terms = self.glossary_options
         default = [
-            entry for entry in read_glossary(DEFAULT_IT_GLOSSARY) if entry["term"] not in disabled_terms
+            entry for entry in self.it_glossary_terms() if entry["term"] not in disabled_terms
         ] if default_enabled else []
         custom = read_glossary(self.data_dir / GLOSSARY_FILENAME) if custom_enabled else []
         return combine_glossaries(default, custom, self.team_glossary[1] if team is None else team)
+
+    def it_glossary_terms(self) -> list:
+        return read_glossary(DEFAULT_IT_GLOSSARY) if self.server_it_terms is None else self.server_it_terms
 
     def recognize_audio(self, audio: Path, transcript: Path, task: Task, progress: Progress) -> bool:
         read_progress = self.worker_progress(progress, "Распознавание речи")

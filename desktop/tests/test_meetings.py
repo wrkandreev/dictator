@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
 
 from dictator_desktop.app import DictatorWindow
 from dictator_desktop.history import History, flac_duration
@@ -75,6 +75,47 @@ class MeetingWindowTests(unittest.TestCase):
         w.poll()
         w.open_record(record.id)
         return record
+
+    def test_team_glossaries_download_and_toggle_independently(self):
+        w = self.window
+        w.team.state = {"glossary_catalog": 3}
+        catalog = {"revision": 3, "glossaries": [
+            {"id": "it", "name": "IT-термины", "revision": 1, "term_count": 1},
+            {"id": "a", "name": "Продукты", "revision": 2, "term_count": 1},
+            {"id": "b", "name": "Клиенты", "revision": 3, "term_count": 1},
+        ]}
+        terms = {"it": "SSH", "a": "Продукт А", "b": "Клиент Б"}
+
+        def request(method, route, callback, **kwargs):
+            self.assertEqual(method, "GET")
+            if route == "glossaries":
+                callback(catalog)
+                return
+            _, identifier, revision = route.split("/")
+            entry = next(item for item in catalog["glossaries"] if item["id"] == identifier)
+            callback({"revision": int(revision), "snapshot": {"version": 1, "name": entry["name"],
+                      "terms": [{"term": terms[identifier], "variants": []}]}})
+
+        with patch.object(w.team, "request", side_effect=request) as transport:
+            w.team.download_glossary_catalog(w.refresh_team_glossaries)
+            self.assertEqual(transport.call_count, 4)
+            w.team.download_glossary_catalog(w.refresh_team_glossaries)
+            self.assertEqual(transport.call_count, 5)
+        switches = {switch.text(): switch for switch in w.team_glossary_rows.widget().findChildren(QCheckBox)}
+
+        def applied_terms():
+            return {item["term"] for item in w.runtime.glossary_terms()}
+
+        self.assertEqual(applied_terms(), {"SSH"})
+        switches["Продукты"].click()
+        switches["Клиенты"].click()
+        self.assertEqual(applied_terms(), {"SSH", "Продукт А", "Клиент Б"})
+        switches["Продукты"].click()
+        w.default_glossary_enabled.click()
+        self.assertEqual(applied_terms(), {"Клиент Б"})
+        w.team.state = {}
+        w.refresh_team_glossaries()
+        self.assertEqual(applied_terms(), {"Клиент Б"})
 
     def test_saving_voice_from_recording_publishes_without_a_proposal(self):
         w = self.window

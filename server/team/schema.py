@@ -22,6 +22,7 @@ class State(serializers.Serializer):
     user_id = serializers.CharField()
     username = serializers.CharField()
     access_revision = serializers.IntegerField()
+    glossary_catalog = serializers.IntegerField(min_value=0)
     glossary = GlossaryState()
     directory = DirectoryState()
     voices_mode = serializers.ChoiceField(choices=("drafts_only", "test", "approved"))
@@ -45,6 +46,16 @@ class GlossarySnapshot(serializers.Serializer):
 class Glossary(serializers.Serializer):
     revision = serializers.IntegerField()
     snapshot = GlossarySnapshot()
+
+
+class GlossarySummary(Counts):
+    id = serializers.SlugField()
+    name = serializers.CharField()
+    term_count = serializers.IntegerField(min_value=0)
+
+
+class GlossaryCatalog(Counts):
+    glossaries = GlossarySummary(many=True)
 
 
 class Directory(serializers.Serializer):

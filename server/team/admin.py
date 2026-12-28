@@ -21,6 +21,7 @@ from .models import (
     Company,
     Contact,
     Device,
+    Glossary,
     GlossaryRevision,
     ImportDraft,
     Proposal,
@@ -33,6 +34,7 @@ from .operations import (
     audit,
     change_access,
     clean_glossary,
+    default_glossary,
     directory_event,
     glossary_at,
     glossary_diff,
@@ -183,6 +185,8 @@ class ReadOnly(admin.ModelAdmin):
 
 class ImportForm(forms.Form):
     file = forms.FileField(label="Словарь JSON v1")
+    glossary = forms.ModelChoiceField(label="Куда загрузить", queryset=Glossary.objects.all(), required=False,
+                                      empty_label="По названию из JSON")
     mode = forms.ChoiceField(label="Режим", choices=[("merge", "Дополнить"), ("replace", "Заменить целиком")])
 
 
@@ -197,7 +201,8 @@ def error_notice(site, request, error):
 
 @admin.register(GlossaryRevision, site=team_admin)
 class GlossaryAdmin(ReadOnly):
-    list_display = ("revision", "actor", "created")
+    list_display = ("glossary", "revision", "actor", "created")
+    list_filter = ("glossary",)
     change_list_template = "team/glossary_list.html"
     change_form_template = "team/glossary_detail.html"
 
@@ -228,7 +233,7 @@ class GlossaryAdmin(ReadOnly):
         if request.method == "POST" and form.is_valid():
             try:
                 raw = form.cleaned_data["file"].read(MAX_IMPORT_BYTES + 1)
-                draft = preview_import(request.user, raw, form.cleaned_data["mode"])
+                draft = preview_import(request.user, raw, form.cleaned_data["mode"], form.cleaned_data["glossary"])
             except ValidationError as error:
                 error_notice(self, request, error)
             else:
@@ -241,12 +246,13 @@ class GlossaryAdmin(ReadOnly):
         state = locked_state()
         draft = get_object_or_404(ImportDraft, pk=pk, actor=request.user,
                                   created__gte=timezone.now() - timedelta(hours=24))
+        current_revision = draft.glossary.revision if draft.glossary_id else 0
         if request.method == "POST":
             if "cancel" in request.POST:
                 draft.delete()
                 return redirect("admin:team_glossaryrevision_changelist")
             try:
-                if draft.base_revision != state.glossary_revision:
+                if draft.base_revision != current_revision:
                     # A merged snapshot contains the previous base. Re-import the file
                     # to avoid overwriting another editor's newly published changes.
                     raise StaleRevision()
@@ -259,7 +265,8 @@ class GlossaryAdmin(ReadOnly):
                     return redirect("admin:team_glossary_confirm", draft.pk)
                 if any(draft.changes[k] for k in ("changed", "removed", "conflicts")) and not request.POST.get("confirmed"):
                     raise ValidationError("Подтвердите изменения после просмотра.")
-                revision = publish_glossary(state, request.user, draft.snapshot, draft.base_revision)
+                revision = publish_glossary(state, request.user, draft.snapshot, draft.base_revision,
+                                            glossary=draft.glossary)
             except APIException as error:
                 error_notice(self, request, error)
             else:
@@ -268,7 +275,7 @@ class GlossaryAdmin(ReadOnly):
                 return redirect("admin:team_glossaryrevision_changelist")
         return render(request, "team/preview.html", {
             **self.admin_site.each_context(request), "draft": draft, "changes": draft.changes,
-            "stale": draft.base_revision != state.glossary_revision,
+            "stale": draft.base_revision != current_revision,
         })
 
     @transaction.atomic
@@ -277,11 +284,12 @@ class GlossaryAdmin(ReadOnly):
         if request.method != "POST":
             from django.http import HttpResponseNotAllowed
             return HttpResponseNotAllowed(["POST"])
-        state = locked_state()
+        locked_state()
         old = get_object_or_404(GlossaryRevision, revision=revision)
-        draft = ImportDraft.objects.create(actor=request.user, base_revision=state.glossary_revision,
+        current = old.glossary.revision
+        draft = ImportDraft.objects.create(actor=request.user, base_revision=current, glossary=old.glossary,
                                            snapshot=old.snapshot, changes=glossary_diff(
-                                               glossary_at(state.glossary_revision), old.snapshot,
+                                               glossary_at(current), old.snapshot,
                                            ), mode="restore")
         return redirect("admin:team_glossary_confirm", draft.pk)
 
@@ -376,6 +384,8 @@ class DecisionForm(forms.Form):
                                                         ("changes", "Вернуть на уточнение"),
                                                         ("reject", "Отклонить")])
     data = forms.CharField(label="Публикуемые поля", widget=forms.Textarea(attrs={"rows": 8}), required=False)
+    glossary = forms.ModelChoiceField(label="Словарь", queryset=Glossary.objects.all(), required=False,
+                                     empty_label="Тензум по умолчанию")
     existing_company = forms.ModelChoiceField(label="Объединить с существующей компанией",
                                               queryset=Company.objects.filter(active=True), required=False)
     existing_contact = forms.ModelChoiceField(label="Связать с существующим контактом",
@@ -447,6 +457,8 @@ class ProposalAdmin(ReadOnly):
         })
         if proposal.kind != Proposal.Kind.DIRECTORY:
             del form.fields["existing_company"], form.fields["existing_contact"]
+        if proposal.kind != Proposal.Kind.TERM:
+            del form.fields["glossary"]
         if proposal.kind == Proposal.Kind.VOICE:
             del form.fields["data"]
         if request.method == "POST" and form.is_valid():
@@ -463,7 +475,7 @@ class ProposalAdmin(ReadOnly):
                 return redirect("admin:team_proposal_changelist")
         current = None
         if proposal.kind == Proposal.Kind.TERM:
-            current = next((term for term in glossary_at(state.glossary_revision)["terms"]
+            current = next((term for term in glossary_at(default_glossary().revision)["terms"]
                             if term["term"].casefold() == proposal.payload["term"].casefold()), None)
         return render(request, "team/review.html", {
             **self.admin_site.each_context(request), "form": form, "proposal": proposal, "current": current,
@@ -482,9 +494,11 @@ class ProposalAdmin(ReadOnly):
             else:
                 data = json.loads(decision["data"])
                 if proposal.kind == Proposal.Kind.TERM:
-                    old = glossary_at(state.glossary_revision)
+                    glossary = decision.get("glossary") or default_glossary()
+                    old = glossary_at(glossary.revision)
                     incoming = clean_glossary(json.dumps({"version": 1, "name": "Тензум", "terms": [data]}).encode())
-                    revision = publish_glossary(state, actor, merge_glossary(old, incoming), state.glossary_revision)
+                    revision = publish_glossary(state, actor, merge_glossary(old, incoming), glossary.revision,
+                                                glossary=glossary)
                     proposal.outcome = {"glossary_revision": revision}
                 else:
                     proposal.outcome = publish_directory(state, actor, proposal, data, decision["existing_company"],

@@ -1,6 +1,8 @@
 import json
+import unicodedata
 from collections import defaultdict
 from datetime import timedelta
+from uuid import uuid4
 
 from dictator_desktop.glossary import GlossaryFormatError, parse_glossary, phrase_words
 from dictator_desktop.speakers import EMBEDDING_VERSION
@@ -15,6 +17,7 @@ from .models import (
     Company,
     Contact,
     DirectoryChange,
+    Glossary,
     GlossaryRevision,
     ImportDraft,
     TeamState,
@@ -23,6 +26,8 @@ from .models import (
 )
 
 EMPTY = {"version": 1, "name": "Тензум", "terms": []}
+DEFAULT_GLOSSARY_ID = "tenzum"
+IT_GLOSSARY_ID = "it"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 
 
@@ -46,6 +51,10 @@ def glossary_at(revision):
     return GlossaryRevision.objects.get(revision=revision).snapshot if revision else EMPTY
 
 
+def default_glossary():
+    return Glossary.objects.get(pk=DEFAULT_GLOSSARY_ID)
+
+
 def audit(actor, action, entity):
     Audit.objects.create(actor=actor, action=action, entity=str(entity))
 
@@ -57,12 +66,16 @@ def clean_glossary(raw, allow_empty=False):
         # The existing desktop accepts only populated files. The server also supports
         # publishing an explicitly empty snapshot.
         data = json.loads(raw.decode("utf-8-sig"))
-        if allow_empty and isinstance(data, dict) and data.get("terms") == []:
-            if type(data.get("version")) is int and data["version"] == 1 and str(data.get("name", "")).strip():
-                return dict(EMPTY)
-        _, terms = parse_glossary(raw)
+        if (allow_empty and isinstance(data, dict) and data.get("terms") == []
+                and type(data.get("version")) is int and data["version"] == 1
+                and isinstance(data.get("name"), str) and data["name"].strip()):
+            name, terms = data["name"].strip(), []
+        else:
+            name, terms = parse_glossary(raw)
     except (GlossaryFormatError, UnicodeError, ValueError, RecursionError) as error:
         raise ValidationError({"file": str(error)}) from error
+    if len(name) > 160 or any(unicodedata.category(char).startswith("C") for char in name):
+        raise ValidationError({"name": "Название должно занимать одну строку и содержать до 160 символов."})
     if len(terms) > 10_000:
         raise ValidationError({"terms": "В одном словаре допустимо до 10 000 терминов."})
     entries = []
@@ -87,7 +100,7 @@ def clean_glossary(raw, allow_empty=False):
             **{k: term[k] for k in ("description", "sources", "ambiguous", "exact_only") if k in term},
             "term": term["term"].strip(), "variants": list(variants.values()),
         })
-    return {**EMPTY, "terms": entries}
+    return {**EMPTY, "name": name, "terms": entries}
 
 
 def glossary_diff(old, new):
@@ -136,36 +149,51 @@ def merge_glossary(old, incoming):
         prior = rows.get(key, {})
         variants = {phrase_words(s): s for s in [*prior.get("variants", []), *row.get("variants", [])]}
         rows[key] = {**prior, **row, "variants": list(variants.values())}
-    return {**EMPTY, "terms": list(rows.values())}
+    return {**old, "terms": list(rows.values())}
 
 
-def publish_glossary(state, actor, snapshot, expected):
-    if state.glossary_revision != expected:
+def glossary_by_name(name):
+    return next((item for item in Glossary.objects.all() if item.name.casefold() == name.casefold()), None)
+
+
+def publish_glossary(state, actor, snapshot, expected, *, glossary):
+    if (glossary.revision if glossary else 0) != expected:
         raise StaleRevision()
     snapshot = clean_glossary(json.dumps(snapshot, ensure_ascii=False).encode(), allow_empty=True)
     old = glossary_at(expected)
     if glossary_diff(old, snapshot)["conflicts"]:
         raise ValidationError({"terms": "Разрешите конфликт вариантов перед публикацией."})
-    if snapshot == old:
+    if glossary is None:
+        if glossary_by_name(snapshot["name"]):
+            raise StaleRevision("Словарь с таким названием уже появился. Загрузите файл повторно.")
+        glossary = Glossary.objects.create(id=uuid4().hex, name=snapshot["name"])
+    snapshot["name"] = glossary.name
+    if expected and snapshot == old:
         return expected
     state.glossary_revision += 1
-    GlossaryRevision.objects.create(revision=state.glossary_revision, snapshot=snapshot, actor=actor)
+    GlossaryRevision.objects.create(revision=state.glossary_revision, snapshot=snapshot, actor=actor, glossary=glossary)
+    glossary.revision = state.glossary_revision
+    glossary.term_count = len(snapshot["terms"])
+    glossary.save(update_fields=["revision", "term_count"])
     state.save(update_fields=["glossary_revision"])
     audit(actor, "glossary_published", state.glossary_revision)
     return state.glossary_revision
 
 
 @transaction.atomic
-def preview_import(actor, raw, mode):
-    state = locked_state()
+def preview_import(actor, raw, mode, glossary=None):
+    locked_state()
     ImportDraft.objects.filter(created__lt=timezone.now() - timedelta(hours=24)).delete()
-    old = glossary_at(state.glossary_revision)
     incoming = clean_glossary(raw, allow_empty=mode == "replace")
-    snapshot = merge_glossary(old, incoming) if mode == "merge" else incoming
+    glossary = Glossary.objects.get(pk=glossary.pk) if glossary else glossary_by_name(incoming["name"])
+    revision = glossary.revision if glossary else 0
+    old = glossary_at(revision)
+    old = {**old, "name": glossary.name if glossary else incoming["name"]}
+    snapshot = merge_glossary(old, incoming) if mode == "merge" else {**incoming, "name": old["name"]}
     changes = glossary_diff(old, snapshot)
     meta = json.loads(raw.decode("utf-8-sig"))
     changes["source_notes"] = {key: meta[key] for key in ("review", "coverage") if key in meta}
-    return ImportDraft.objects.create(actor=actor, base_revision=state.glossary_revision,
+    return ImportDraft.objects.create(actor=actor, base_revision=revision, glossary=glossary,
                                       snapshot=snapshot, changes=changes, mode=mode)
 
 

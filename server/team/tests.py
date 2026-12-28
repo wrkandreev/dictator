@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from dictator_desktop.speakers import EMBEDDING_VERSION
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -12,6 +13,7 @@ from .models import (
     Authorization,
     Company,
     Contact,
+    Glossary,
     GlossaryRevision,
     Proposal,
     TeamState,
@@ -112,6 +114,34 @@ class TeamTests(TestCase):
         colliding = self.import_glossary("Тензум Сервис")
         self.assertEqual(self.publish(colliding.url).status_code, 200)
         self.assertEqual(GlossaryRevision.objects.count(), 1)
+
+    def test_dictionary_catalog_keeps_versions_and_imports_separate(self):
+        self.connect()
+        call_command("seed_it_glossary", verbosity=0)
+        call_command("seed_it_glossary", verbosity=0)
+        self.assertEqual(self.api.get(API + "glossary").json()["revision"], 0)
+        self.assertEqual(GlossaryRevision.objects.count(), 1)
+
+        def upload(name, term):
+            payload = {"version": 1, "name": name, "terms": [{"term": term, "variants": ["пример фразы"]}]}
+            return self.client.post("/admin/team/glossaryrevision/import/", {
+                "file": SimpleUploadedFile("glossary.json", json.dumps(payload).encode()), "mode": "merge",
+            })
+
+        tenzum = upload("Тензум", "Тензум")
+        products = upload("Продукты", "Продукт А")
+        self.assertEqual(self.publish(tenzum.url).status_code, 302)
+        self.assertEqual(self.publish(products.url).status_code, 302)
+        catalog = self.api.get(API + "glossaries").json()
+        items = {entry["name"]: entry for entry in catalog["glossaries"]}
+        self.assertEqual(set(items), {"IT-термины", "Тензум", "Продукты"})
+        self.assertEqual(catalog["revision"], 3)
+        product = items["Продукты"]
+        path = API + f'glossaries/{product["id"]}/{product["revision"]}'
+        self.assertEqual(self.api.get(path).json()["snapshot"]["terms"][0]["term"], "Продукт А")
+        self.assertEqual(self.api.get(API + f'glossaries/it/{product["revision"]}').status_code, 404)
+        self.assertEqual(self.api.get(API + "glossary").json()["revision"], items["Тензум"]["revision"])
+        self.assertEqual(Glossary.objects.get(pk="it").revision, 1)
 
     def test_proposal_idempotency_edit_and_publish(self):
         self.connect()

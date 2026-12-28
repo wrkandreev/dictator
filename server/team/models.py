@@ -59,20 +59,35 @@ class TeamState(models.Model):
     directory_revision = models.PositiveBigIntegerField(default=0)
 
 
+class Glossary(models.Model):
+    id = models.SlugField(primary_key=True, max_length=40)
+    name = models.CharField(max_length=160)
+    revision = models.PositiveBigIntegerField(default=0)
+    term_count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["name", "id"]
+
+    def __str__(self):
+        return self.name
+
+
 class GlossaryRevision(models.Model):
     revision = models.PositiveBigIntegerField(unique=True)
     snapshot = models.JSONField()
     actor = models.ForeignKey(User, on_delete=models.PROTECT)
+    glossary = models.ForeignKey(Glossary, on_delete=models.PROTECT, default="tenzum", verbose_name="Словарь")
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["-revision"]
-        verbose_name_plural = "Версии словаря"
+        verbose_name_plural = "Словари команды"
 
 
 class ImportDraft(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     actor = models.ForeignKey(User, on_delete=models.CASCADE)
+    glossary = models.ForeignKey(Glossary, null=True, on_delete=models.CASCADE)
     base_revision = models.PositiveBigIntegerField()
     snapshot = models.JSONField()
     changes = models.JSONField()

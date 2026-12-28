@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from dictator_desktop.glossary import (
-    AGENT_PROMPT, DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
+    AGENT_PROMPT, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
     import_glossary, read_glossary,
 )
 from dictator_desktop.directory_ui import DirectoryControls
@@ -455,12 +455,12 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         default_row = QHBoxLayout()
         default_info = QWidget()
         default_summary = column(default_info, (0, 0, 0, 0), 4)
-        default_summary.addWidget(label("Встроенный IT-словарь", "sectionTitle"))
+        default_summary.addWidget(label("IT-термины", "sectionTitle"))
         self.default_glossary_status = label(style="small", muted=True)
         default_summary.addWidget(self.default_glossary_status)
         default_row.addWidget(default_info, 1)
         self.default_glossary_enabled = QCheckBox("Использовать")
-        self.default_glossary_enabled.setAccessibleName("Использовать встроенный IT-словарь")
+        self.default_glossary_enabled.setAccessibleName("Использовать IT-словарь")
         default_row.addWidget(self.default_glossary_enabled)
         self.default_glossary_terms = button("Термины", self.choose_default_terms)
         default_row.addWidget(self.default_glossary_terms)
@@ -471,17 +471,18 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         dictionaries.addWidget(divider)
 
         team_row = QHBoxLayout()
-        team_info = QVBoxLayout()
-        team_info.addWidget(label("Словарь Тензум", "sectionTitle"))
-        self.team_glossary_status = label(style="small", muted=True)
-        team_info.addWidget(self.team_glossary_status)
-        team_row.addLayout(team_info, 1)
-        self.team_glossary_enabled = QCheckBox("Использовать")
-        self.team_glossary_enabled.setChecked(self.settings.value("team/glossary", True, type=bool))
-        self.team_glossary_enabled.toggled.connect(self.team_glossary_toggled)
-        team_row.addWidget(self.team_glossary_enabled)
+        team_row.addWidget(label("Словари команды", "sectionTitle"), 1)
         team_row.addWidget(button("Команда", lambda: self.navigate(self.team_page)))
         dictionaries.addLayout(team_row)
+        self.team_glossary_status = label(style="small", muted=True)
+        dictionaries.addWidget(self.team_glossary_status)
+        self.team_glossary_rows = QScrollArea()
+        self.team_glossary_rows.setFrameShape(QFrame.Shape.NoFrame)
+        self.team_glossary_rows.setWidgetResizable(True)
+        self.team_glossary_rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.team_glossary_rows.hide()
+        self.team_glossary_rows_key = None
+        dictionaries.addWidget(self.team_glossary_rows)
         divider = QFrame()
         divider.setObjectName("dictionaryDivider")
         divider.setFixedHeight(1)
@@ -568,23 +569,24 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
 
     def set_glossary_enabled(self, key: str, enabled: bool) -> None:
         self.settings.setValue(key, enabled)
-        self.update_glossary_options()
+        self.refresh_team_glossaries()
 
     def update_glossary_options(self) -> None:
         disabled = frozenset(self.settings.value("glossary/disabledITTerms", [], type=list))
-        built_in = read_glossary(DEFAULT_IT_GLOSSARY)
+        built_in = self.runtime.it_glossary_terms()
         self.runtime.glossary_options = (
             self.default_glossary_enabled.isChecked(), self.custom_glossary_enabled.isChecked(), disabled,
         )
         self.default_glossary_terms.setEnabled(bool(built_in))
         count = sum(entry["term"] not in disabled for entry in built_in)
         if built_in:
-            self.default_glossary_status.setText(f"Выбрано терминов — {count} из {len(built_in)}")
+            source = "С сервера" if self.runtime.server_it_terms is not None else "Встроенный словарь"
+            self.default_glossary_status.setText(f"{source} · выбрано {count} из {len(built_in)} терминов")
         else:
             self.default_glossary_status.setText("Словарь недоступен")
 
     def choose_default_terms(self) -> None:
-        entries = read_glossary(DEFAULT_IT_GLOSSARY)
+        entries = self.runtime.it_glossary_terms()
         dialog = QDialog(self)
         dialog.setWindowTitle("Термины IT-словаря")
         dialog.resize(520, 540)

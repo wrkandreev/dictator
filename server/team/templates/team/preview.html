@@ -1,6 +1,6 @@
 {% extends "admin/base_site.html" %}
 {% block content %}
-<h1>Предпросмотр обновления словаря</h1>
+<h1>{{ draft.snapshot.name }} · предпросмотр</h1>
 <p>Исходная версия {{ draft.base_revision }}</p>
 {% if stale %}<p class="errornote">Появилась новая версия. Загрузите файл повторно.</p>{% endif %}
 <dl>

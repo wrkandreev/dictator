@@ -195,25 +195,58 @@ class TeamControls:
             button.setVisible(online)
             button.setEnabled(not team.busy)
         self.team_later.setVisible(online and team.updates)
-        self.team_update.setEnabled(online and not team.busy and (team.updates or team.cache.get("glossary") is None))
+        self.team_update.setEnabled(online and not team.busy and (team.updates or not team.glossaries))
         self.team_logout.setVisible(bool(team.identity))
         notice_revision = (team.state.get("glossary", {}).get("revision"),
                            team.state.get("directory", {}).get("revision"))
         self.team_notice.setVisible(online and team.updates and notice_revision != getattr(self, "deferred_team", None))
-        snapshot = team.glossary
-        terms = snapshot["snapshot"]["terms"]
-        enabled = self.team_glossary_enabled.isChecked()
-        self.team_glossary_status.setText(
-            f'Версия {snapshot["revision"]} · терминов {len(terms)}'
-            + (f' · {snapshot["updated"]}' if snapshot.get("updated") else "")
-            if snapshot["revision"] else "Подключите команду и загрузите словарь."
-        )
-        self.team_glossary_enabled.setEnabled(bool(terms))
-        self.runtime.team_glossary = (snapshot["revision"] if enabled else 0, terms if enabled else [])
+        self.refresh_team_glossaries()
 
-    def team_glossary_toggled(self, checked):
-        self.settings.setValue("team/glossary", checked)
-        self.refresh_team()
+    def team_glossary_setting(self, identifier):
+        if identifier == "tenzum":
+            return "team/glossary"
+        return f'team/glossaries/{self.team.identity.get("team_id", "")}/{identifier}'
+
+    def refresh_team_glossaries(self):
+        entries = self.team.glossaries
+        it = next((entry for entry in entries if entry["id"] == "it"), None)
+        self.runtime.server_it_terms = it["snapshot"]["terms"] if it else None
+        self.update_glossary_options()
+        dictionaries = [entry for entry in entries if entry["id"] != "it"]
+        signature = tuple((self.team_glossary_setting(entry["id"]), entry["revision"], entry["name"])
+                          for entry in dictionaries)
+        if self.team_glossary_rows_key != signature:
+            self.team_glossary_rows_key = signature
+            body = QWidget()
+            layout = QVBoxLayout(body)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(2)
+            for entry, (key, _, name) in zip(dictionaries, signature, strict=True):
+                row = QHBoxLayout()
+                switch = QCheckBox(name)
+                switch.setChecked(self.settings.value(key, entry["id"] == "tenzum", type=bool))
+                switch.toggled.connect(lambda checked, setting=key: self.team_dictionary_toggled(setting, checked))
+                row.addWidget(switch, 1)
+                row.addWidget(text_label(f'{len(entry["snapshot"]["terms"])} терминов', "small", True))
+                layout.addLayout(row)
+            layout.addStretch()
+            self.team_glossary_rows.setWidget(body)
+            self.team_glossary_rows.setFixedHeight(min(120, max(32, len(dictionaries) * 29)))
+        self.team_glossary_rows.setVisible(bool(dictionaries))
+        self.team_glossary_status.setVisible(not dictionaries)
+        self.team_glossary_status.setText("Других командных словарей пока нет." if self.team.identity
+                                          else "Войдите в команду, чтобы загрузить словари.")
+        active = [entry for entry in dictionaries if self.settings.value(
+            self.team_glossary_setting(entry["id"]), entry["id"] == "tenzum", type=bool,
+        )]
+        revision = max((entry["revision"] for entry in active), default=0)
+        if it and self.default_glossary_enabled.isChecked():
+            revision = max(revision, it["revision"])
+        self.runtime.team_glossary = (revision, [term for entry in active for term in entry["snapshot"]["terms"]])
+
+    def team_dictionary_toggled(self, key, checked):
+        self.settings.setValue(key, checked)
+        self.refresh_team_glossaries()
 
     def team_share_problem(self, message):
         self.detail_notice.setText(message)

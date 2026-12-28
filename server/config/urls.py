@@ -10,6 +10,8 @@ urlpatterns = [
     path("api/v1/password/change", api.ChangePassword.as_view()),
     path("api/v1/state", api.StateView.as_view()),
     path("api/v1/glossary", api.GlossaryView.as_view()),
+    path("api/v1/glossaries", api.GlossaryCatalogView.as_view()),
+    path("api/v1/glossaries/<slug:glossary>/<int:revision>", api.GlossaryVersionView.as_view()),
     path("api/v1/directory", api.DirectoryView.as_view()),
     path("api/v1/directory/companies/<uuid:pk>", api.CompanyCreateView.as_view()),
     path("api/v1/directory/contacts/<uuid:pk>", api.ContactCreateView.as_view()),
