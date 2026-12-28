@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from dictator_desktop.history import History, Recording
 from dictator_desktop.runtime import Cancelled, Runtime, Task
-from dictator_desktop.ui import ACCENT, INK, MUTED, STYLE, DropArea, HistoryRow, icon
+from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, icon
 
 
 CENTER = Qt.AlignmentFlag.AlignHCenter
@@ -321,9 +321,9 @@ class DictatorWindow(QMainWindow):
         return page
 
     def navigate(self, page: QWidget) -> bool:
-        if page is not self.detail_page and self.pages.currentWidget() is self.detail_page:
-            if not self.save_note(quiet=True):
-                return False
+        if (page is not self.detail_page and self.pages.currentWidget() is self.detail_page
+                and not self.save_note(quiet=True)):
+            return False
         self.pages.setCurrentWidget(page)
         self.nav_upload.setChecked(page is self.upload_page)
         self.nav_history.setChecked(page is not self.upload_page)
@@ -345,9 +345,9 @@ class DictatorWindow(QMainWindow):
         self.open_record(item.data(Qt.ItemDataRole.UserRole))
 
     def open_record(self, identifier: str) -> None:
-        if self.pages.currentWidget() is self.detail_page:
-            if self.selected == identifier or not self.save_note(quiet=True):
-                return
+        if (self.pages.currentWidget() is self.detail_page
+                and (self.selected == identifier or not self.save_note(quiet=True))):
+            return
         record = self.records[identifier]
         self.selected = record.id
         self.record_title.setText(record.source_name)
