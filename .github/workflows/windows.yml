@@ -1,0 +1,63 @@
+name: Dictator for Windows
+
+on:
+  push:
+    branches: [main, windows-video]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build Dictator.exe
+        shell: pwsh
+        run: ./windows/build.ps1
+      - name: Verify the packaged window and video transcription
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'dictator-localappdata'
+          New-Item -ItemType Directory -Force $env:LOCALAPPDATA | Out-Null
+          $app = Start-Process ./windows/dist/Dictator.exe -PassThru
+          try {
+            $data = Join-Path $env:LOCALAPPDATA 'Dictator'
+            $marker = Join-Path $data 'Runtime/prepared.json'
+            $setupError = Join-Path $data 'Runtime/setup-error.txt'
+            $deadline = (Get-Date).AddMinutes(8)
+            while (-not (Test-Path $marker)) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "Dictator exited before first-run setup completed." }
+              if (Test-Path $setupError) { throw (Get-Content -Raw $setupError) }
+              if ((Get-Date) -ge $deadline) { throw "First-run setup timed out." }
+              Start-Sleep -Seconds 2
+            }
+            Push-Location windows
+            try {
+              python verify.py
+              if ($LASTEXITCODE -ne 0) { throw "Video transcription failed." }
+            }
+            finally {
+              Pop-Location
+            }
+          }
+          finally {
+            if (-not $app.HasExited) {
+              Get-Process -Name Dictator -ErrorAction SilentlyContinue | Stop-Process -Force
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dictator-Windows-x64
+          path: windows/dist/Dictator.exe
+          if-no-files-found: error

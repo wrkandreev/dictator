@@ -1,5 +1,7 @@
 # Dictator
 
+[Dictator для Windows](windows/README.md) расшифровывает видео с помощью FFmpeg и GigaAM.
+
 Dictator is a small macOS menu bar utility for local, offline Russian-language
 dictation powered by GigaAM v3 e2e RNNT.
 
