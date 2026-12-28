@@ -364,6 +364,7 @@ class DictatorWindow(QMainWindow):
         self.note.setPlainText(record.note)
         self.note_changed()
         self.navigate(self.detail_page)
+        self.transcript.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def note_changed(self) -> None:
         if self.selected is not None:
