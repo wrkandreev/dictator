@@ -1,0 +1,73 @@
+name: Publish Dictator release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Collect verified desktop packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_sha=$(git log -1 --format=%H -- desktop .github/workflows/desktop.yml)
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/desktop.yml/runs?head_sha=$source_sha&event=push&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')
+          if [[ -z "$run_id" ]]; then
+            echo "No desktop CI run found for $source_sha" >&2
+            exit 1
+          fi
+
+          passed=$(gh run view "$run_id" --json jobs --jq '.jobs[] | select(.conclusion == "success") | .name')
+          for platform in Windows-x64 Linux-x64; do
+            if ! grep -Fxq "$platform" <<< "$passed"; then
+              echo "$platform has not passed verification in run $run_id" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p packages
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts")
+          for platform in Windows-x64 Linux-x64 macOS-arm64; do
+            if ! grep -Fxq "$platform" <<< "$passed"; then
+              continue
+            fi
+            name="Dictator-$platform"
+            read -r artifact_id digest < <(
+              jq -er --arg name "$name" '.artifacts[] | select(.name == $name and (.expired | not)) | [.id, .digest] | @tsv' <<< "$artifacts"
+            )
+            archive="$RUNNER_TEMP/$name.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$archive"
+            echo "${digest#sha256:}  $archive" | sha256sum --check
+            case "$platform" in
+              Windows-x64) cp "$archive" "packages/$name.zip" ;;
+              Linux-x64) unzip -j "$archive" "$name.tar.gz" -d packages ;;
+              macOS-arm64) unzip -j "$archive" "$name.zip" -d packages ;;
+            esac
+          done
+      - name: Publish the release with its packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$draft" == "false" ]]; then
+            gh release view "$GITHUB_REF_NAME" --json url,assets
+            exit 0
+          fi
+          if [[ -z "$draft" ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-from-tag \
+              --title "Dictator $GITHUB_REF_NAME"
+          fi
+          gh release upload "$GITHUB_REF_NAME" packages/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
