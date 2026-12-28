@@ -1,13 +1,16 @@
 """Verify first launch and the installed video transcription pipeline."""
 
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 from threading import Event
+from uuid import uuid4
 
 from dictator_desktop.history import History, search_terms
 from dictator_desktop.runtime import Runtime, Task
@@ -78,6 +81,30 @@ def main(executable: Path) -> None:
         assert record.id in history.search((record,), search_terms(query), Event())
         history.delete(record.id)
         assert not transcript_path.exists() and not history.list()
+
+        if sys.platform in {"win32", "linux"}:
+            if sys.platform == "win32":
+                devices = runtime.meeting_devices(task)
+                print(f"WASAPI devices: {len(devices['microphones'])} microphones, {len(devices['outputs'])} outputs")
+            pending = runtime.pending_meeting
+            pending.mkdir()
+            (pending / "session.json").write_text(json.dumps({
+                "id": uuid4().hex, "started_at": datetime.now().astimezone().isoformat(),
+            }), encoding="utf-8")
+            (pending / "tracks.json").write_text("[48000, 48000]", encoding="utf-8")
+            task.run([
+                str(runtime.ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(sample),
+                "-ar", "48000", "-ac", "1", "-f", "s16le", str(pending / "0.pcm"),
+            ], runtime.env)
+            (pending / "1.pcm").write_bytes(bytes(48_000 * 2))
+            meeting = runtime.save_pending_meeting(history, task, progress, lambda _: None).record
+            audio = history.audio / meeting.audio_name
+            transcript = history.transcripts / meeting.transcript_name
+            assert audio.is_file() and transcript.is_file() and not runtime.has_pending_meeting()
+            history.save_note(meeting.id, "Запись встречи")
+            assert History(data_dir).list()[0].note == "Запись встречи"
+            history.delete(meeting.id)
+            assert not audio.exists() and not transcript.exists() and not history.list()
 
 
 if __name__ == "__main__":

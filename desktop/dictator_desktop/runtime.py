@@ -13,7 +13,10 @@ import threading
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from dictator_desktop.history import History, Recording
 
@@ -40,6 +43,8 @@ REQUIREMENTS = (
     "onnxruntime==1.24.3",
     "imageio-ffmpeg==0.8.2",
     "msvc-runtime==14.51.36231; sys_platform == 'win32'",
+    "pyaudiowpatch==0.2.12.9; sys_platform == 'win32'",
+    "soundcard==0.4.6; sys_platform == 'linux'",
 )
 GIGAAM_URL = "https://huggingface.co/istupakov/gigaam-v3-onnx/resolve/7f6d12bba540bd0b3bb1c198ad18d7e5b0f043c2"
 SILERO_URL = "https://huggingface.co/istupakov/silero-vad-onnx/resolve/4eb445749f1adca3812a6a971e870c7d344d733d"
@@ -66,6 +71,12 @@ class ProcessError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class MeetingResult:
+    record: Recording
+    warning: str = ""
+
+
 class Task:
     def __init__(self):
         self.cancelled = threading.Event()
@@ -86,7 +97,8 @@ class Task:
                     pass
 
     def run(
-        self, args: list[str], env: dict[str, str], on_line: Callable[[str], None] | None = None
+        self, args: list[str], env: dict[str, str], on_line: Callable[[str], None] | None = None,
+        *, stop: threading.Event | None = None,
     ) -> None:
         with tempfile.TemporaryFile() as errors:
             with self.lock:
@@ -98,7 +110,7 @@ class Task:
                     self.process = subprocess.Popen(
                         args,
                         env=env,
-                        stdin=subprocess.DEVNULL,
+                        stdin=subprocess.PIPE if stop is not None else subprocess.DEVNULL,
                         stdout=subprocess.PIPE if on_line else subprocess.DEVNULL,
                         stderr=errors,
                         text=True,
@@ -111,6 +123,17 @@ class Task:
                         ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
                 process = self.process
 
+            if stop is not None:
+                def stop_capture() -> None:
+                    stop.wait()
+                    process.stdin.close()
+                    try:
+                        process.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+
+                stopper = threading.Thread(target=stop_capture, daemon=True)
+                stopper.start()
             try:
                 if process.stdout is not None:
                     for line in process.stdout:
@@ -122,6 +145,9 @@ class Task:
                     process.wait()
                 if process.stdout is not None:
                     process.stdout.close()
+                if stop is not None:
+                    stop.set()
+                    stopper.join()
                 with self.lock:
                     self.process = None
 
@@ -141,6 +167,8 @@ class Runtime:
         self.marker = self.tools / "prepared.json"
         self.setup_error = self.tools / "setup-error.txt"
         self.worker = Path(__file__).with_name("recognizer.py")
+        self.capture_worker = Path(__file__).with_name("meeting_capture.py")
+        self.pending_meeting = data_dir / "PendingMeeting"
         self.python = self.venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         self.ffmpeg: Path | None = None
         self.uv = self.tools / ("uv.exe" if os.name == "nt" else "uv")
@@ -291,32 +319,120 @@ class Runtime:
             audio = Path(directory) / "audio.wav"
             transcript = Path(directory) / "transcript.txt"
             progress("Извлечение аудио из видео", None)
-            try:
-                task.run([
-                    str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
-                    "-protocol_whitelist", "file", "-i", str(source), "-map", "0:a:0",
-                    "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0",
-                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio),
-                ], self.env)
-            except ProcessError as error:
-                if "matches no streams" in str(error):
-                    raise ValueError("В выбранном файле нет звуковой дорожки.") from error
-                raise
-
-            def read_progress(line: str) -> None:
-                try:
-                    value = json.loads(line).get("percent")
-                except (ValueError, AttributeError):
-                    return
-                if isinstance(value, (int, float)):
-                    progress("Распознавание речи", value)
-
-            progress("Распознавание речи", 0)
-            task.run([
-                str(self.python), str(self.worker), str(self.models), "--audio", str(audio), "--output", str(transcript),
-            ], self.env, read_progress)
-            task.check()
-            if transcript.stat().st_size == 0:
+            self.normalize_audio(source, audio, task)
+            if not self.recognize_audio(audio, transcript, task, progress):
                 return None
             progress("Сохранение стенограммы", None)
             return history.save(source, transcript)
+
+    def normalize_audio(self, source: Path, audio: Path, task: Task) -> None:
+        try:
+            task.run([
+                str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-protocol_whitelist", "file", "-i", str(source), "-map", "0:a:0",
+                "-vn", "-sn", "-dn", "-af", "aresample=async=1:first_pts=0",
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio),
+            ], self.env)
+        except ProcessError as error:
+            if "matches no streams" in str(error):
+                raise ValueError("В выбранном файле нет звуковой дорожки.") from error
+            raise
+
+    def recognize_audio(self, audio: Path, transcript: Path, task: Task, progress: Progress) -> bool:
+        def read_progress(line: str) -> None:
+            try:
+                value = json.loads(line).get("percent")
+            except (ValueError, AttributeError):
+                return
+            if isinstance(value, (int, float)):
+                progress("Распознавание речи", value)
+
+        progress("Распознавание речи", 0)
+        task.run([
+            str(self.python), str(self.worker), str(self.models), "--audio", str(audio), "--output", str(transcript),
+        ], self.env, read_progress)
+        task.check()
+        return transcript.stat().st_size != 0
+
+    def meeting_devices(self, task: Task) -> dict:
+        lines = []
+        task.run([str(self.python), str(self.capture_worker), "devices"], self.env, lines.append)
+        if not lines:
+            raise RuntimeError("Не удалось получить список звуковых устройств.")
+        return json.loads(lines[-1])
+
+    def has_pending_meeting(self) -> bool:
+        return (self.pending_meeting / "session.json").is_file() and any(
+            (path := self.pending_meeting / f"{index}.pcm").is_file() and path.stat().st_size
+            for index in range(2)
+        )
+
+    def record_meeting(
+        self, microphone: str, speaker: str, history: History, task: Task, stop: threading.Event,
+        progress: Progress, capture_event: Callable[[dict], None], audio_saved: Callable[[Recording], None],
+    ) -> MeetingResult | None:
+        if self.has_pending_meeting():
+            raise RuntimeError("Сначала сохраните незавершённую запись.")
+        self.pending_meeting.mkdir(exist_ok=True)
+        (self.pending_meeting / "session.json").write_text(json.dumps({
+            "id": uuid4().hex, "started_at": datetime.now().astimezone().isoformat(),
+        }), encoding="utf-8")
+
+        warning = ""
+        try:
+            task.run([
+                str(self.python), str(self.capture_worker), "record", "--",
+                str(self.pending_meeting), microphone, speaker,
+            ], self.env, lambda line: capture_event(json.loads(line)), stop=stop)
+        except ProcessError as error:
+            if not self.has_pending_meeting():
+                raise
+            warning = f"Запись прервалась. Сохранена её доступная часть.\n\n{error}"
+        if not self.has_pending_meeting():
+            return None
+        return self.save_pending_meeting(history, task, progress, audio_saved, warning)
+
+    def save_pending_meeting(
+        self, history: History, task: Task, progress: Progress,
+        audio_saved: Callable[[Recording], None], warning: str = "",
+    ) -> MeetingResult:
+        directory = self.pending_meeting
+        session = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        rates = json.loads((directory / "tracks.json").read_text(encoding="utf-8"))
+        audio = directory / "meeting.flac"
+        tracks = [
+            (source, rate) for index, rate in enumerate(rates)
+            if (source := directory / f"{index}.pcm").is_file() and source.stat().st_size
+        ]
+        if not tracks:
+            raise ValueError("В записи нет аудио.")
+        if len(tracks) == 1 and not warning:
+            warning = "Сохранён звук только с одного устройства."
+        progress("Сохранение аудиозаписи", None)
+        command = [str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+        for source, rate in tracks:
+            command.extend(["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(source)])
+        if len(tracks) == 2:
+            command.extend([
+                "-filter_complex",
+                "[0:a]aresample=48000[mic];[1:a]aresample=48000[output];"
+                "[mic][output]amix=inputs=2:duration=longest:dropout_transition=0",
+            ])
+        task.run([*command, "-ar", "48000", "-ac", "1", "-c:a", "flac", str(audio)], self.env)
+        record = history.save_meeting(UUID(session["id"]).hex, datetime.fromisoformat(session["started_at"]), audio)
+        audio_saved(record)
+        for name in ("0.pcm", "1.pcm", "tracks.json", "session.json", "meeting.flac"):
+            (directory / name).unlink(missing_ok=True)
+        self.transcribe_meeting(record, history, task, progress)
+        return MeetingResult(record, warning)
+
+    def transcribe_meeting(self, record: Recording, history: History, task: Task, progress: Progress) -> MeetingResult:
+        with tempfile.TemporaryDirectory(prefix="audio-", dir=self.tools) as directory:
+            output = Path(directory) / "audio.wav"
+            transcript = Path(directory) / "transcript.txt"
+            progress("Подготовка аудиозаписи", None)
+            self.normalize_audio(history.audio / record.audio_name, output, task)
+            if self.recognize_audio(output, transcript, task, progress):
+                progress("Сохранение стенограммы", None)
+                history.save_transcript(record, transcript)
+        return MeetingResult(record)

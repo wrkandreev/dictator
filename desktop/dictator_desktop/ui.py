@@ -21,6 +21,7 @@ QLabel#percent { color: #28564a; font-weight: 600; }
 QFrame#rail { background: #182b26; }
 QLabel#brand { color: #f4faf6; font-size: 22px; font-weight: 700; }
 QLabel#railActivity { color: #cfdfd7; font-size: 12px; }
+QLabel#recordingTime { color: #943d36; font-size: 17px; font-weight: 600; }
 QFrame#railRule { background: #3a5047; }
 QFrame#brandMark { background: #365b4e; border-radius: 9px; }
 QFrame#uploadMark { background: #e8f1ec; border-radius: 15px; }
@@ -55,11 +56,17 @@ QPushButton#back:focus { border-color: #4b7869; }
 QPushButton#danger { background: transparent; color: #943d36; border: 1px solid transparent; }
 QPushButton#danger:hover { background: #f7eae7; }
 QPushButton#danger:focus { border-color: #b77369; }
+QPushButton#stop { background: #943d36; color: white; border-color: #943d36; }
+QPushButton#stop:hover { background: #79332d; }
+QPushButton#stop:focus { border-color: #cb8e83; }
 QLineEdit#historySearch {
     background: white; border: 1px solid #cbd9d1; border-radius: 8px; padding: 8px 11px;
     selection-background-color: #cde2d6; selection-color: #162421;
 }
 QLineEdit#historySearch:focus { border-color: #4b7869; }
+QComboBox { background: white; border: 1px solid #cbd9d1; border-radius: 8px; padding: 8px 11px; }
+QComboBox:focus { border-color: #4b7869; }
+QComboBox:disabled { background: #f3f6f4; color: #53645e; }
 QListWidget { background: white; border: 0; outline: 0; }
 QTextBrowser { background: white; border: 0; selection-background-color: #cde2d6; selection-color: #162421; }
 QPlainTextEdit {
@@ -81,6 +88,9 @@ STROKES = {
     "add": (((5, 12), (19, 12)), ((12, 5), (12, 19))),
     "history": (((6, 4), (19, 4), (19, 20), (6, 20), (6, 4)), ((9, 9), (16, 9)), ((9, 14), (16, 14))),
     "folder": (((3, 6), (9, 6), (11, 8), (21, 8), (21, 19), (3, 19), (3, 6)),),
+    "microphone": (((9, 5), (10, 4), (14, 4), (15, 5), (15, 13), (14, 14), (10, 14), (9, 13), (9, 5)),
+                   ((6, 11), (6, 14), (8, 17), (12, 18), (16, 17), (18, 14), (18, 11)),
+                   ((12, 18), (12, 21)), ((8, 21), (16, 21))),
     "upload": (((12, 16), (12, 3)), ((7, 8), (12, 3), (17, 8)), ((4, 15), (4, 20), (20, 20), (20, 15))),
     "file": (((6, 3), (14, 3), (19, 8), (19, 21), (6, 21), (6, 3)), ((14, 3), (14, 8), (19, 8))),
     "back": (((20, 12), (4, 12)), ((11, 5), (4, 12), (11, 19))),

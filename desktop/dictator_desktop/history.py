@@ -16,6 +16,7 @@ class Recording:
     created_at: str
     transcript_name: str
     note: str
+    audio_name: str = ""
 
 
 def search_text(text: str) -> str:
@@ -30,6 +31,7 @@ class History:
     def __init__(self, data_dir: Path):
         self.transcripts = data_dir / "Transcripts"
         self.transcripts.mkdir(parents=True, exist_ok=True)
+        self.audio = data_dir / "Audio"
         self.pending_deletes = data_dir / ".pending-delete"
         self.database = data_dir / "history.sqlite3"
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -40,15 +42,19 @@ class History:
                     source_name TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     transcript_name TEXT NOT NULL UNIQUE,
-                    note TEXT NOT NULL DEFAULT ''
+                    note TEXT NOT NULL DEFAULT '',
+                    audio_name TEXT NOT NULL DEFAULT ''
                 )
             """)
+            columns = {column[1] for column in db.execute("PRAGMA table_info(recordings)")}
+            if "audio_name" not in columns:
+                db.execute("ALTER TABLE recordings ADD COLUMN audio_name TEXT NOT NULL DEFAULT ''")
             self._recover_deletes(db)
 
     def list(self) -> list[Recording]:
         with closing(sqlite3.connect(self.database)) as db:
             rows = db.execute("""
-                SELECT id, source_name, created_at, transcript_name, note
+                SELECT id, source_name, created_at, transcript_name, note, audio_name
                 FROM recordings ORDER BY created_at DESC, rowid DESC
             """)
             return [Recording(*row) for row in rows]
@@ -74,6 +80,43 @@ class History:
                 destination.unlink(missing_ok=True)
                 raise
         return recording
+
+    def save_meeting(self, identifier: str, started_at: datetime, audio: Path) -> Recording:
+        stem = f"meeting_{started_at:%Y-%m-%d_%H-%M-%S}_{identifier}"
+        record = Recording(
+            identifier, f"Встреча {started_at:%d.%m.%Y %H:%M}",
+            started_at.isoformat(), f"{stem}.txt", "", f"{stem}.flac",
+        )
+        self.audio.mkdir(exist_ok=True)
+        destination = self.audio / record.audio_name
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("""
+                SELECT id, source_name, created_at, transcript_name, note, audio_name
+                FROM recordings WHERE id = ?
+            """, (identifier,)).fetchone()
+            if prior:
+                return Recording(*prior)
+            moved = not destination.is_file()
+            if moved:
+                audio.replace(destination)
+            try:
+                db.execute("""
+                    INSERT INTO recordings (id, source_name, created_at, transcript_name, audio_name)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (record.id, record.source_name, record.created_at, record.transcript_name, record.audio_name))
+                db.commit()
+            except sqlite3.Error:
+                if moved:
+                    destination.replace(audio)
+                raise
+        return record
+
+    def save_transcript(self, record: Recording, draft: Path) -> None:
+        with tempfile.TemporaryDirectory(dir=self.transcripts) as directory:
+            temporary = Path(directory) / "transcript.txt"
+            temporary.write_bytes(draft.read_bytes())
+            temporary.replace(self.transcripts / record.transcript_name)
 
     def save_note(self, identifier: str, note: str) -> None:
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -104,44 +147,48 @@ class History:
     def delete(self, identifier: str) -> None:
         with closing(sqlite3.connect(self.database)) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT transcript_name FROM recordings WHERE id = ?", (identifier,)).fetchone()
+            row = db.execute("SELECT transcript_name, audio_name FROM recordings WHERE id = ?", (identifier,)).fetchone()
             if row is None:
                 return
-            name, = row
-            if Path(name).name != name or Path(name).suffix != ".txt":
-                raise ValueError("Некорректное имя файла стенограммы.")
-
-            transcript = self.transcripts / name
             self.pending_deletes.mkdir(exist_ok=True)
-            staged = self.pending_deletes / name
+            moved = []
             try:
-                transcript.replace(staged)
-            except FileNotFoundError:
-                if transcript.exists():
-                    raise
-            try:
+                for name, directory, suffix in zip(row, (self.transcripts, self.audio), (".txt", ".flac"), strict=True):
+                    if not name:
+                        continue
+                    if Path(name).name != name or Path(name).suffix != suffix:
+                        raise ValueError("Некорректное имя файла записи.")
+                    original = directory / name
+                    if original.is_file():
+                        staged = self.pending_deletes / name
+                        original.replace(staged)
+                        moved.append((original, staged))
                 db.execute("DELETE FROM recordings WHERE id = ?", (identifier,))
                 db.commit()
-            except sqlite3.Error:
-                if staged.is_file():
-                    staged.replace(transcript)
+            except (OSError, sqlite3.Error, ValueError):
+                for original, staged in moved:
+                    staged.replace(original)
                 raise
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:
-                # Retry cleanup at the next startup if the file is temporarily locked.
-                pass
+            for _, staged in moved:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    # Retry cleanup at the next startup if the file is temporarily locked.
+                    pass
 
     def _recover_deletes(self, db: sqlite3.Connection) -> None:
         if not self.pending_deletes.is_dir():
             return
-        for staged in self.pending_deletes.glob("*.txt"):
-            if not staged.is_file():
+        for staged in self.pending_deletes.iterdir():
+            if not staged.is_file() or staged.suffix not in {".txt", ".flac"}:
                 continue
-            record = db.execute("SELECT 1 FROM recordings WHERE transcript_name = ?", (staged.name,)).fetchone()
-            transcript = self.transcripts / staged.name
-            if record and not transcript.exists():
-                staged.replace(transcript)
+            record = db.execute(
+                "SELECT 1 FROM recordings WHERE transcript_name = ? OR audio_name = ?", (staged.name, staged.name)
+            ).fetchone()
+            original = (self.transcripts if staged.suffix == ".txt" else self.audio) / staged.name
+            if record and not original.exists():
+                original.parent.mkdir(exist_ok=True)
+                staged.replace(original)
             else:
                 try:
                     staged.unlink(missing_ok=True)

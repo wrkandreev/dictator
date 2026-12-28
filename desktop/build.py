@@ -17,6 +17,7 @@ def main() -> None:
         str(python), "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
         "--noupx", "--name", "Dictator", "--osx-bundle-identifier", "io.github.wrkandreev.dictator",
         "--add-data", "dictator_desktop/recognizer.py:dictator_desktop",
+        "--add-data", "dictator_desktop/meeting_capture.py:dictator_desktop",
         "--add-data", "licenses:licenses", "run_dictator.py",
     ], cwd=ROOT, check=True)
 
