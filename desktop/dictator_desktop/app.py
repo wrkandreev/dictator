@@ -10,12 +10,12 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
-    QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from dictator_desktop.history import History, Recording
+from dictator_desktop.history import History, Recording, search_terms
 from dictator_desktop.runtime import Cancelled, Runtime, Task
 from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, icon
 
@@ -38,7 +38,8 @@ def button(text: str, action, style: str = "", glyph: str | None = None) -> QPus
     widget.clicked.connect(action)
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
     if glyph:
-        widget.setIcon(icon(glyph, "#e0ece4" if style == "nav" else ACCENT))
+        color = {"nav": "#e0ece4", "danger": "#943d36"}.get(style, ACCENT)
+        widget.setIcon(icon(glyph, color))
         widget.setIconSize(QSize(17, 17))
     return widget
 
@@ -85,6 +86,8 @@ class DictatorWindow(QMainWindow):
         self.records: dict[str, Recording] = {}
         self.selected: str | None = None
         self.transcript_text = ""
+        self.search_version = 0
+        self.search_cancel: threading.Event | None = None
 
         self.setWindowTitle("Dictator")
         self.setWindowIcon(icon("brand"))
@@ -95,6 +98,9 @@ class DictatorWindow(QMainWindow):
         self.setFont(font)
         self.setStyleSheet(STYLE)
         self.build()
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.timeout.connect(self.start_search)
         self.load_history()
         self.navigate(self.upload_page)
 
@@ -244,7 +250,18 @@ class DictatorWindow(QMainWindow):
     def build_history(self) -> QWidget:
         page = QWidget()
         layout = column(page, (38, 34, 38, 24), 19)
-        layout.addWidget(label("История", "pageTitle"))
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(label("История", "pageTitle"), 1)
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("historySearch")
+        self.search_input.setAccessibleName("Поиск по текстам стенограмм")
+        self.search_input.setPlaceholderText("Поиск по стенограммам")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setMinimumWidth(240)
+        self.search_input.setMaximumWidth(320)
+        self.search_input.textChanged.connect(self.queue_search)
+        toolbar.addWidget(self.search_input)
+        layout.addLayout(toolbar)
         card = QFrame()
         card.setObjectName("surface")
         card_layout = column(card, (7, 7, 7, 7), 0)
@@ -259,13 +276,20 @@ class DictatorWindow(QMainWindow):
         self.list.setItemDelegate(HistoryRow(self.list))
         self.list.itemClicked.connect(self.activate_record)
         self.list.itemActivated.connect(self.activate_record)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.history_menu)
+        delete_key = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.list)
+        delete_key.setContext(Qt.ShortcutContext.WidgetShortcut)
+        delete_key.activated.connect(lambda: self.delete_history_item(self.list.currentItem()))
         self.history_states.addWidget(self.list)
 
         empty = QWidget()
         empty_layout = column(empty, (0, 0, 0, 0), 12)
         empty_layout.addStretch()
-        empty_layout.addWidget(label("Записей пока нет", "cardTitle"), 0, CENTER)
-        empty_layout.addWidget(button("Добавить видео", lambda: self.navigate(self.upload_page), "primary"), 0, CENTER)
+        self.history_empty_title = label("Записей пока нет", "cardTitle")
+        empty_layout.addWidget(self.history_empty_title, 0, CENTER)
+        self.history_empty_action = button("Добавить видео", lambda: self.navigate(self.upload_page), "primary")
+        empty_layout.addWidget(self.history_empty_action, 0, CENTER)
         empty_layout.addStretch()
         self.history_states.addWidget(empty)
         return page
@@ -273,7 +297,11 @@ class DictatorWindow(QMainWindow):
     def build_detail(self) -> QWidget:
         page = QWidget()
         layout = column(page, (38, 22, 38, 24), 15)
-        layout.addWidget(button("К истории", lambda: self.navigate(self.history_page), "back", "back"), 0, LEFT)
+        actions = QHBoxLayout()
+        actions.addWidget(button("К истории", lambda: self.navigate(self.history_page), "back", "back"))
+        actions.addStretch()
+        actions.addWidget(button("Удалить запись", self.delete_selected, "danger", "trash"))
+        layout.addLayout(actions)
         head = QHBoxLayout()
         head.setSpacing(18)
         title_box = QVBoxLayout()
@@ -339,16 +367,100 @@ class DictatorWindow(QMainWindow):
     def load_history(self) -> None:
         self.records = {record.id: record for record in self.history.list()}
         self.list.clear()
+        self.queue_search()
+
+    def render_history(self, matches: dict[str, str] | None = None) -> None:
+        self.list.clear()
         for record in self.records.values():
+            if matches is not None and record.id not in matches:
+                continue
+            preview = matches[record.id] if matches is not None else " ".join(record.note.split())
             item = QListWidgetItem(record.source_name)
             item.setData(Qt.ItemDataRole.UserRole, record.id)
-            item.setData(Qt.ItemDataRole.UserRole + 1, (" ".join(record.note.split()), format_date(record)))
+            item.setData(Qt.ItemDataRole.UserRole + 1, (preview, format_date(record)))
             item.setToolTip(escape(record.source_name))
             self.list.addItem(item)
-        self.history_states.setCurrentIndex(0 if self.records else 1)
+        self.history_empty_title.setText("Ничего не найдено" if matches is not None else "Записей пока нет")
+        self.history_empty_action.setVisible(matches is None)
+        self.history_states.setCurrentIndex(0 if self.list.count() else 1)
+
+    def queue_search(self) -> None:
+        self.search_version += 1
+        if self.search_cancel is not None:
+            self.search_cancel.set()
+        self.search_timer.stop()
+        if not search_terms(self.search_input.text()):
+            self.render_history()
+        elif not self.records:
+            self.render_history({})
+        else:
+            if not self.list.count():
+                self.history_empty_title.setText("Поиск по стенограммам…")
+                self.history_empty_action.hide()
+                self.history_states.setCurrentIndex(1)
+            self.search_timer.start(180)
+
+    def start_search(self) -> None:
+        terms = search_terms(self.search_input.text())
+        records = tuple(self.records.values())
+        version = self.search_version
+        cancelled = self.search_cancel = threading.Event()
+
+        def run() -> None:
+            matches = self.history.search(records, terms, cancelled)
+            if not cancelled.is_set():
+                self.events.put(("history_matches", version, matches))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def activate_record(self, item: QListWidgetItem) -> None:
-        self.open_record(item.data(Qt.ItemDataRole.UserRole))
+        identifier = item.data(Qt.ItemDataRole.UserRole)
+        if identifier in self.records:
+            self.open_record(identifier)
+
+    def history_menu(self, point) -> None:
+        item = self.list.itemAt(point)
+        if item is None:
+            return
+        identifier = item.data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self.list)
+        remove = menu.addAction("Удалить запись…")
+        if menu.exec(self.list.viewport().mapToGlobal(point)) == remove:
+            self.delete_record(identifier)
+        menu.deleteLater()
+
+    def delete_history_item(self, item: QListWidgetItem | None) -> None:
+        if item is not None:
+            self.delete_record(item.data(Qt.ItemDataRole.UserRole))
+
+    def delete_selected(self) -> None:
+        if self.selected is not None:
+            self.delete_record(self.selected)
+
+    def delete_record(self, identifier: str) -> None:
+        record = self.records.get(identifier)
+        if record is None:
+            return
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Удаление записи", record.source_name, parent=self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText("TXT со стенограммой и личная заметка будут удалены.")
+        remove = dialog.addButton("Удалить", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() != remove:
+            return
+        try:
+            self.history.delete(record.id)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            QMessageBox.warning(self, "Не удалось удалить запись", str(error))
+            return
+        if self.selected == record.id:
+            self.selected = None
+            self.transcript_text = ""
+        self.load_history()
+        self.navigate(self.history_page)
 
     def open_record(self, identifier: str) -> None:
         if (self.pages.currentWidget() is self.detail_page
@@ -503,6 +615,11 @@ class DictatorWindow(QMainWindow):
                 if self.task is not None and not self.task.cancelled.is_set():
                     self.show_progress(*data)
                 continue
+            if event == "history_matches":
+                version, matches = data
+                if version == self.search_version and not self.closing:
+                    self.render_history(matches)
+                continue
             if self.closing:
                 self.task = None
                 self.close()
@@ -549,6 +666,8 @@ class DictatorWindow(QMainWindow):
         if not self.save_note(quiet=True):
             event.ignore()
         elif self.task is None:
+            if self.search_cancel is not None:
+                self.search_cancel.set()
             event.accept()
         else:
             event.ignore()

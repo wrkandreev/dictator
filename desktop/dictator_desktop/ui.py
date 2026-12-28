@@ -52,6 +52,14 @@ QPushButton#back {
 }
 QPushButton#back:hover { background: #e8f1eb; }
 QPushButton#back:focus { border-color: #4b7869; }
+QPushButton#danger { background: transparent; color: #943d36; border: 1px solid transparent; }
+QPushButton#danger:hover { background: #f7eae7; }
+QPushButton#danger:focus { border-color: #b77369; }
+QLineEdit#historySearch {
+    background: white; border: 1px solid #cbd9d1; border-radius: 8px; padding: 8px 11px;
+    selection-background-color: #cde2d6; selection-color: #162421;
+}
+QLineEdit#historySearch:focus { border-color: #4b7869; }
 QListWidget { background: white; border: 0; outline: 0; }
 QTextBrowser { background: white; border: 0; selection-background-color: #cde2d6; selection-color: #162421; }
 QPlainTextEdit {
@@ -77,6 +85,7 @@ STROKES = {
     "file": (((6, 3), (14, 3), (19, 8), (19, 21), (6, 21), (6, 3)), ((14, 3), (14, 8), (19, 8))),
     "back": (((20, 12), (4, 12)), ((11, 5), (4, 12), (11, 19))),
     "copy": (((8, 8), (20, 8), (20, 20), (8, 20), (8, 8)), ((4, 16), (4, 4), (16, 4))),
+    "trash": (((4, 6), (20, 6)), ((9, 6), (9, 3), (15, 3), (15, 6)), ((6, 6), (7, 21), (17, 21), (18, 6))),
     "next": (((9, 5), (15, 12), (9, 19)),),
 }
 

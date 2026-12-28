@@ -7,8 +7,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from threading import Event
 
-from dictator_desktop.history import History
+from dictator_desktop.history import History, search_terms
 from dictator_desktop.runtime import Runtime, Task
 
 
@@ -67,10 +68,16 @@ def main(executable: Path) -> None:
         ], runtime.env)
         record = runtime.transcribe(video, history, task, progress)
         assert record is not None, "Russian speech was not detected"
-        transcript = (history.transcripts / record.transcript_name).read_text(encoding="utf-8-sig")
+        transcript_path = history.transcripts / record.transcript_name
+        transcript = transcript_path.read_text(encoding="utf-8-sig")
         assert re.search(r"^\[\d+:\d\d:\d\d – \d+:\d\d:\d\d\] .*?[а-яё]", transcript, re.I | re.M)
         history.save_note(record.id, "Проверка истории")
         assert any(item.id == record.id and item.note == "Проверка истории" for item in History(data_dir).list())
+
+        query = " ".join(re.findall(r"[а-яё]+", transcript, re.IGNORECASE)[:2]).upper()
+        assert record.id in history.search((record,), search_terms(query), Event())
+        history.delete(record.id)
+        assert not transcript_path.exists() and not history.list()
 
 
 if __name__ == "__main__":
