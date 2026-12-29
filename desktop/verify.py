@@ -83,7 +83,8 @@ def main(executable: Path) -> None:
             "name": "Проверка словаря",
             "terms": [{"term": "DictatorTestTerm", "variants": [spoken_term[0]]}],
         }), encoding="utf-8")
-        corrected = runtime.transcribe(video, history, task, progress)
+        # A transcription keeps its initial glossary snapshot until the task ends.
+        corrected = runtime.transcribe(video, history, Task(), progress)
         assert corrected is not None
         corrected_text = (history.transcripts / corrected.transcript_name).read_text(encoding="utf-8-sig")
         assert "DictatorTestTerm" in corrected_text, "The bundled worker did not apply the glossary"
