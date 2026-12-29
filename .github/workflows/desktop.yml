@@ -25,7 +25,7 @@ jobs:
             executable: desktop/dist/Dictator/Dictator.exe
             artifact: desktop/dist/Dictator/
           - name: macOS-arm64
-            runner: macos-26
+            runner: macos-15
             executable: desktop/dist/Dictator.app/Contents/MacOS/Dictator
             artifact: desktop/dist/Dictator-macOS-arm64.zip
           - name: Linux-x64
