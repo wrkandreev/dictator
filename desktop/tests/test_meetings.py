@@ -11,7 +11,9 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QInputDialog, QLineEdit, QListWidget, QMenu, QMessageBox,
+)
 
 from dictator_desktop.app import DictatorWindow
 from dictator_desktop.history import History, flac_duration
@@ -50,7 +52,74 @@ class MeetingStorageTests(unittest.TestCase):
             self.assertEqual(list(history.transcripts.iterdir()), [])
 
 
-@unittest.skipUnless(sys.platform in {"win32", "linux"}, "Meeting capture is unavailable")
+class VoiceExcerptWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        with patch.object(QTimer, "singleShot"):
+            self.window = DictatorWindow(root)
+        self.addCleanup(self.window.deleteLater)
+        self.window.timer.stop()
+        self.window.ready = True
+        self.record = save_meeting(self.window.history, root)
+
+    def load_participant(self, last_end):
+        w = self.window
+        def part(start, end):
+            return dict(start=start, end=end, text="Проверка", tokens=[])
+        speech = {"mic": [part(0, 250), part(7000, last_end)], "output": [part(1000, 5000)]}
+        doc = make_document({"mic": True, "output": True}, speech, {}, "mic", None)
+        for row in doc["rows"]:
+            row["speaker"] = "mic"
+        doc["names"]["mic"] = "Анна"
+        w.history.publish_speakers(self.record, doc, None)
+        w.load_history()
+        w.open_record(self.record.id)
+
+    def test_short_first_reply_saves_all_eight_seconds(self):
+        w = self.window
+        self.load_participant(10750)
+        intervals = [["mic", 0, 250], ["output", 1000, 5000], ["mic", 7000, 10750]]
+
+        def accept(dialog):
+            excerpts = dialog.findChild(QListWidget)
+            self.assertEqual(excerpts.count(), 3)
+            self.assertEqual(excerpts.currentRow(), 0)
+            save = dialog.findChild(QDialogButtonBox).buttons()[0]
+            self.assertTrue(save.isEnabled())
+            excerpts.item(0).setCheckState(Qt.CheckState.Unchecked)
+            self.assertFalse(save.isEnabled())
+            excerpts.item(0).setCheckState(Qt.CheckState.Checked)
+            save.click()
+            return dialog.result()
+
+        def worker(operation, work):
+            w.finish_voice_job("done", operation, work(Task(), lambda *_: None))
+
+        result = ({"mic": [1., 0.]}, {"mic": intervals})
+        with (patch.object(QDialog, "exec", accept), patch.object(w, "start", side_effect=worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=result) as extract):
+            w.remember_voice("mic", 0)
+        self.assertEqual(extract.call_args.args[-1], {"mic": intervals})
+        key, _ = w.history.profiles()[0]["samples"][0]
+        self.assertEqual(w.history.voice_sample(key)["intervals"], intervals)
+
+    def test_insufficient_speech_reports_total_for_all_replies(self):
+        w = self.window
+        self.load_participant(10000)
+        with patch.object(QDialog, "exec") as dialog:
+            w.remember_voice("mic", 0)
+            dialog.assert_not_called()
+        self.assertIn("7,25 с", w.detail_notice.text())
+        self.assertFalse(w.history.profiles())
+
+
+@unittest.skipUnless(sys.platform in {"win32", "linux", "darwin"}, "Meeting capture is unavailable")
 class MeetingWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -165,6 +234,167 @@ class MeetingWindowTests(unittest.TestCase):
         w.voice_source.click()
         self.assertEqual(w.selected, record.id)
         self.assertEqual(w.voice_filter.currentData(), "mic")
+
+    def test_confirm_team_participant_keeps_previous_sample_and_other_matches(self):
+        w = self.window
+        first = self.open_processing_meeting()
+        text = dict(start=0, end=12000, text="Проверка голоса", tokens=[])
+        doc = make_document({"mic": True, "output": True}, {"mic": [text], "output": [text]}, {}, "mic", None)
+        old = w.history.publish_speakers(first, doc, None)
+        w.team.identity = {"server": "https://example.test", "user_id": "1", "team_id": "test"}
+        w.team.token = "test"
+        w.team.state = {"voices_mode": "approved"}
+        company = {"id": "c", "name": "Маяк"}
+        contact = {"id": "a", "company_id": "c", "name": "Анна", "role": ""}
+        w.team.cache.put("directory", {"revision": 4, "companies": [company], "contacts": [contact],
+                                      "profiles": []}, private=True)
+        scope = w.voice_sync.scope
+        intervals = [["output", 0, 12000]]
+        old_id = w.history.save_sample(first, old["revision"], "output", None, "Анна", [1., 0.],
+                                       intervals, sync_scope=scope, contact="a")
+        w.history.set_voice_sync(old_id, scope, "a", "published")
+        profile_id = w.history.profiles()[0]["id"]
+        second = save_meeting(w.history, self.root)
+        w.history.publish_speakers(second, doc, None)
+        w.task = None
+        w.load_history()
+        w.open_record(second.id)
+        match = dict(id="team/a", name="Анна", team={"company": company, "samples": [old_id]})
+        w.voice_matches[second.id] = {"output": match, "mic": dict(id="b", name="Иван")}
+        sent = []
+
+        def network(method, endpoint, callback, **kwargs):
+            if endpoint == "voices/access":
+                self.assertEqual(kwargs["data"]["contact_ids"], ["a"])
+                callback({"access_revision": w.team.access, "samples": [{"id": old_id}]})
+            elif endpoint == "voices/publishing":
+                callback({"enabled": True, "contacts": [dict(contact, eligible=True)]})
+            else:
+                self.assertEqual(method, "PUT")
+                sent.append(kwargs["data"])
+                callback({"id": endpoint.rsplit("/", 1)[-1], "contact_id": "a"})
+
+        class ConfirmMenu(QMenu):
+            def exec(self, *_):
+                return next(item for item in self.actions() if item.data() == "output"
+                            or item.text().startswith("Подтвердить и добавить"))
+
+        def dialog_confirm(dialog):
+            combos = {box.accessibleName(): box.currentData() for box in dialog.findChildren(QComboBox)}
+            self.assertEqual(combos["Контакт в справочнике"], "a")
+            self.assertEqual(combos["Профиль голоса"], profile_id)
+            self.assertEqual(dialog.findChild(QListWidget).count(), 1)
+            dialog.findChild(QDialogButtonBox).buttons()[0].click()
+            return dialog.result()
+
+        def worker(operation, work):
+            w.finish_voice_job("done", operation, work(Task(), lambda *_: None))
+
+        with (patch.object(w.team, "request", side_effect=network), patch.object(w.team, "check"),
+              patch("dictator_desktop.voice_ui.QMenu", ConfirmMenu), patch.object(w, "start", side_effect=worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=({"output": [.6, .8]}, {"output": intervals}))):
+            with patch.object(QDialog, "exec", return_value=0):
+                w.voice_menu("output", 1)
+            self.assertFalse(sent)
+            self.assertFalse(w.history.has_samples(second.id))
+            self.assertFalse(w.history.speaker_document(second.id)["names"])
+            with patch.object(QDialog, "exec", dialog_confirm):
+                w.voice_menu("")
+        self.assertEqual(set(w.voice_matches[second.id]), {"mic"})
+        self.assertEqual(w.voice_document["names"], {"output": "Анна"})
+        self.assertIn("Анна", w.transcript_text)
+        profile, = w.history.profiles()
+        self.assertEqual(profile["id"], profile_id)
+        self.assertEqual(profile["vectors"], [[.6, .8], [1., 0.]])
+        self.assertEqual(w.history.sampled_speakers(second.id), {"output"})
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(set(sent[0]), {"vector", "contact_id", "model_version", "duration_ms"})
+        self.assertEqual(sent[0]["contact_id"], "a")
+        self.assertEqual([s["status"] for s in w.history.voice_sync_states().values()], ["published"] * 2)
+
+    def test_add_from_library_selects_named_participant_in_latest_recording(self):
+        w = self.window
+        record = self.open_processing_meeting()
+        text = dict(start=0, end=11000, text="Проверка", tokens=[])
+        doc = make_document({"mic": True}, {"mic": [text]}, {}, "mic", None)
+        doc["names"]["mic"] = "Анна"
+        old = w.history.publish_speakers(record, doc, None)
+        w.history.save_sample(record, old["revision"], "mic", None, "Анна", [1., 0.], [["mic", 0, 9000]])
+        second = save_meeting(w.history, self.root)
+        current = w.history.publish_speakers(second, doc, None)
+        w.task = None
+        w.load_history()
+        w.nav_voices.click()
+        dialogs = []
+
+        def accept(dialog):
+            boxes = {field.accessibleName(): field for field in dialog.findChildren(QComboBox)}
+            if "Запись" in boxes:
+                self.assertEqual(boxes["Запись"].currentData(), second.id)
+                self.assertEqual(boxes["Участник"].currentData()[0], "mic")
+            else:
+                self.assertFalse(boxes["Профиль голоса"].isEnabled())
+            dialogs.append(dialog.windowTitle())
+            dialog.findChild(QDialogButtonBox).buttons()[0].click()
+            return dialog.result()
+
+        def worker(operation, work):
+            w.finish_voice_job("done", operation, work(Task(), lambda *_: None))
+
+        with (patch.object(QDialog, "exec", accept), patch.object(w, "start", side_effect=worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=({"mic": [.6, .8]}, {"mic": [["mic", 0, 11000]]}))):
+            w.voice_add_sample.click()
+        self.assertEqual(len(dialogs), 2)
+        profile, = w.history.profiles()
+        self.assertEqual(len(profile["samples"]), 2)
+        self.assertEqual(w.history.speaker_document(second.id), current)
+
+    def test_colleague_refreshes_cached_voice_and_can_confirm_name_only(self):
+        w = self.window
+        record = self.open_processing_meeting()
+        text = dict(start=0, end=12000, text="Проверка", tokens=[])
+        doc = make_document({"mic": True}, {"mic": [text]}, {}, "mic", None)
+        w.history.publish_speakers(record, doc, None)
+        w.task = None
+        w.display_transcript(record)
+        w.team.identity = {"server": "https://example.test", "user_id": "2", "team_id": "test", "username": "viewer"}
+        w.team.token = "viewer"
+        w.team.state = {"voices_mode": "approved", "glossary": {"revision": 0}, "directory": {"revision": 8}}
+        w.team.cache.put("directory", {"revision": 8, "companies": [{"id": "c", "name": "Маяк"}],
+                                      "contacts": [{"id": "a", "company_id": "c", "name": "Анна", "role": ""}],
+                                      "profiles": []}, private=True)
+        samples = [dict(id="old", contact_id="a", name="Анна"), dict(id="new", contact_id="a", name="Анна")]
+        w.team.cache.put("samples", {"old": dict(samples[0], vector=[1., 0.], company_id="c")}, private=True)
+        routes = []
+
+        def network(method, endpoint, callback, **kwargs):
+            self.assertEqual(method, "POST")
+            routes.append(endpoint)
+            rows = samples
+            if endpoint == "voices/fetch":
+                rows = [dict(samples[0], vector=[1., 0.]), dict(samples[1], vector=[.6, .8])]
+            callback({"access_revision": w.team.access, "samples": rows})
+
+        def worker(operation, work):
+            self.assertEqual(operation, "team_voice_find")
+            w.finish_team_voice("done", work(Task(), lambda *_: None))
+
+        class NameMenu(QMenu):
+            def exec(self, *_):
+                return next(item for item in self.actions() if item.text().startswith("Подтвердить только имя"))
+
+        with (patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted),
+              patch.object(QInputDialog, "getItem", return_value=("Маяк · 1", True)),
+              patch.object(w.team, "request", side_effect=network), patch.object(w, "start", side_effect=worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=({"mic": [.6, .8]}, {})),
+              patch("dictator_desktop.voice_ui.QMenu", NameMenu)):
+            w.team_voice_find(record)
+            self.assertEqual(w.voice_matches[record.id]["mic"]["team"]["samples"], ["old", "new"])
+            w.voice_menu("mic")
+        self.assertEqual(routes, ["voices/access", "voices/fetch", "voices/access"])
+        self.assertEqual(w.voice_document["names"], {"mic": "Анна"})
+        self.assertFalse(w.history.profiles())
+        self.assertFalse(w.history.voice_sync_states())
 
     def test_explicit_voice_contact_and_directory_assignment_use_contact_ids(self):
         w = self.window

@@ -7,16 +7,19 @@ from html import escape
 from pathlib import Path
 import sqlite3
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QSignalBlocker, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QInputDialog, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QMessageBox, QVBoxLayout,
+    QMenu, QMessageBox, QVBoxLayout,
 )
 
-from dictator_desktop.speakers import UNKNOWN, clean_intervals, clean_name, digest, export, label_for
-from dictator_desktop.team_ui import action, text_label
+from dictator_desktop.speakers import (
+    MIN_SAMPLE_MS, SOURCE_LABELS, UNKNOWN, clean_intervals, clean_name, digest, export, label_for, sample_duration,
+)
+from dictator_desktop.team_ui import save_dialog, text_label
 from dictator_desktop.ui import ACCENT, INK, MEDIA_FILTERS
+from dictator_desktop.voice_excerpts import VoiceExcerpts
 
 
 class VoiceControls:
@@ -100,7 +103,8 @@ class VoiceControls:
         y = self.transcript.verticalScrollBar().value()
         self.transcript.setHtml(f'<body style="color: {INK}; font-size: 15px">{"".join(paragraphs)}</body>')
         self.transcript.verticalScrollBar().setValue(y)
-        self.voice_menu_button.setEnabled(bool(filt) and self.task is None)
+        self.voice_menu_button.setText("Участник" if filt else "Участники")
+        self.voice_menu_button.setEnabled(self.voice_filter.count() > 1 and self.task is None)
 
     def transcript_link(self, url):
         if not self.voice_document:
@@ -168,19 +172,39 @@ class VoiceControls:
 
     def voice_menu(self, speaker, index=None):
         document = self.voice_document
-        if not document or not speaker or self.task is not None:
+        if not document or self.task is not None:
             return
+        position = self.voice_menu_button.mapToGlobal(self.voice_menu_button.rect().bottomLeft())
+        matches = self.voice_matches.get(self.selected, {})
+        if not speaker:
+            people = QMenu(self)
+            saved = self.history.sampled_speakers(self.selected)
+            for i in range(1, self.voice_filter.count()):
+                key = self.voice_filter.itemData(i)
+                title = self.voice_filter.itemText(i)
+                if key in saved:
+                    title += " · образец добавлен"
+                elif key in matches and key not in document["names"]:
+                    title += f' · возможно, {matches[key]["name"]}'
+                people.addAction(title.replace("&", "&&")).setData(key)
+            choice = people.exec(position)
+            people.deleteLater()
+            if not choice:
+                return
+            speaker = choice.data()
         menu = QMenu(self)
-        remember = menu.addAction("Сохранить голос…") if speaker != UNKNOWN else None
+        match = matches.get(speaker) if speaker not in document["names"] else None
+        remember = menu.addAction("Подтвердить и добавить образец…") if speaker != UNKNOWN else None
+        use_match = menu.addAction(f"Подтвердить только имя «{match['name']}»") if match else None
+        reject = menu.addAction("Другой человек") if match else None
         rename = menu.addAction("Назвать участника") if speaker != UNKNOWN else None
+        listen = menu.addAction("Прослушать участника")
+        menu.addSeparator()
         move = menu.addAction("Сменить участника реплики") if index is not None else None
         merge = menu.addAction("Объединить участников") if speaker != UNKNOWN else None
         undo = menu.addAction("Отменить последнее изменение") if self.voice_undo else None
-        match = self.voice_matches.get(self.selected, {}).get(speaker)
-        use_match = menu.addAction(f"Подтвердить имя «{match['name']}»") if match else None
-        reject = menu.addAction("Другой человек") if match else None
-        listen = menu.addAction("Прослушать участника")
-        action = menu.exec(self.voice_menu_button.mapToGlobal(self.voice_menu_button.rect().bottomLeft()))
+        action = menu.exec(position)
+        menu.deleteLater()
         if action is None:
             return
         updated = deepcopy(document)
@@ -223,7 +247,10 @@ class VoiceControls:
         elif action == reject:
             updated.setdefault("refused", {}).setdefault(speaker, []).append(match["id"])
         elif action == remember:
-            self.remember_voice(speaker, index)
+            if match and match.get("team"):
+                self.confirm_team_match(speaker, match, document, with_sample=True, index=index)
+            else:
+                self.remember_voice(speaker, index, suggestion=match)
             return
         elif action == listen:
             intervals = clean_intervals(document, speaker)
@@ -270,7 +297,14 @@ class VoiceControls:
         except (OSError, sqlite3.Error, ValueError) as error:
             self.detail_notice.setText(str(error))
             return
-        self.voice_matches.pop(record.id, None)
+        if invalidate:
+            self.voice_matches.pop(record.id, None)
+        else:
+            matches = self.voice_matches.get(record.id, {})
+            for key in list(matches):
+                if any(updated.get(field, {}).get(key) != previous.get(field, {}).get(key)
+                       for field in ("names", "refused")):
+                    matches.pop(key)
         self.display_transcript(record)
         self.voice_undo = previous if keep_undo else None
         self.queue_search()
@@ -371,102 +405,232 @@ class VoiceControls:
         if self.selected == result.record.id:
             self.display_transcript(result.record)
 
-    def remember_voice(self, speaker, index=None):
-        record, document = self.records[self.selected], self.voice_document
-        role = document["rows"][index]["source"] if index is not None else None
-        intervals = clean_intervals(document, speaker, role=role, limit_ms=None)
-        if sum(end - start for _, start, end in intervals) < 8000:
-            self.detail_notice.setText("Нужно от 8 секунд речи участника без эха и одновременных реплик.")
+    def add_voice_sample(self, *, profile_id=None, contact_id=None):
+        if self.task is not None:
+            return
+        scope = self.voice_sync.scope
+        contact = next((c for c in self.team.directory["contacts"] if c["id"] == contact_id), None)
+        profile = next((p for p in self.history.profiles(compatible_only=False) if p["id"] == profile_id), None)
+        if contact_id and (not contact or not self.voice_sync.enabled):
+            QMessageBox.information(self, "Добавить образец", "Подключитесь к команде и обновите справочник.")
+            return
+        if not profile and not contact:
+            return
+        name = (profile or contact)["name"]
+        dialog, form, next_button, status = save_dialog(self, "Добавить образец", "Выбрать фрагменты")
+        dialog.resize(550, 240)
+        form.addRow("Голос", text_label(name, "sectionTitle"))
+        recording, person = QComboBox(), QComboBox()
+        for field, title in ((recording, "Запись"), (person, "Участник")):
+            field.setAccessibleName(title)
+            field.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            form.addRow(title, field)
+        for key in self.history.speaker_record_ids():
+            if key in self.records:
+                recording.addItem(self.records[key].source_name, key)
+        if not recording.count():
+            dialog.deleteLater()
+            QMessageBox.information(self, "Добавить образец", "Откройте запись в истории и разделите речь по участникам.")
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Сохранить голос")
-        dialog.resize(640, 490)
-        layout = QVBoxLayout(dialog)
-        form = QFormLayout()
-        profile = QComboBox()
-        profile.addItem("Создать голос", None)
-        for item in self.history.profiles():
-            profile.addItem(item["name"], item["id"])
-        name = QLineEdit(document["names"].get(speaker, ""))
-        name.setPlaceholderText("Имя участника")
-        profile.currentIndexChanged.connect(lambda value: name.setEnabled(value == 0))
-        form.addRow("Профиль", profile)
-        form.addRow("Имя", name)
+        def participants():
+            document = self.history.speaker_document(recording.currentData())
+            person.clear()
+            person.addItem("Выберите участника", None)
+            matching = []
+            if document:
+                speakers = {}
+                for row in document["rows"]:
+                    if not row.get("echo") and row["speaker"] != UNKNOWN:
+                        speakers.setdefault(row["speaker"], set()).add(row["source"])
+                for key, sources in speakers.items():
+                    title = label_for(document, key)
+                    tracks = " + ".join(SOURCE_LABELS[source] for source in sorted(sources))
+                    if key in document["names"]:
+                        if title.casefold() == name.casefold():
+                            matching.append(person.count())
+                        if document["labels"][key] not in SOURCE_LABELS.values():
+                            title += f' · {document["labels"][key]}'
+                    if title != tracks:
+                        title += f" · {tracks}"
+                    person.addItem(title, (key, document["revision"]))
+            if len(matching) == 1:
+                person.setCurrentIndex(matching[0])
+            status.setText("Проверьте участника и прослушайте фрагменты перед сохранением."
+                           if person.count() > 1 else "В этой записи нет размеченных участников.")
+
+        person.currentIndexChanged.connect(lambda _: next_button.setEnabled(bool(person.currentData())))
+        recording.currentIndexChanged.connect(participants)
+        participants()
+        next_button.clicked.connect(dialog.accept)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted or not person.currentData():
+            return
+        if scope != self.voice_sync.scope or self.task is not None:
+            QMessageBox.information(self, "Добавить образец", "Состояние приложения изменилось. Повторите выбор.")
+            return
+        speaker, revision = person.currentData()
+        self.open_record(recording.currentData())
+        if self.selected != recording.currentData() or not self.voice_document or self.voice_document["revision"] != revision:
+            self.detail_notice.setText("Разметка недоступна или изменилась. Проверьте стенограмму.")
+            return
+        self.voice_filter.setCurrentIndex(self.voice_filter.findData(speaker))
+        self.remember_voice(speaker, profile_id=profile_id, contact_id=contact_id)
+
+    def remember_voice(self, speaker, index=None, *, profile_id=None, contact_id=None, suggestion=None):
+        record, document = self.records[self.selected], self.voice_document
+        intervals = clean_intervals(document, speaker, limit_ms=None)
+        duration = sample_duration(intervals)
+        if duration < MIN_SAMPLE_MS:
+            seconds = f"{duration / 1000:g}".replace(".", ",")
+            self.detail_notice.setText(
+                f"За всю запись у участника «{label_for(document, speaker)}» {seconds} с чистой речи. "
+                "Нужно 8 с в сумме. Проверьте, все ли его реплики подписаны верно."
+            )
+            return
+
         scope = self.voice_sync.scope
         directory = self.team.directory
-        contacts = {item["id"]: item for item in directory["contacts"]}
+        contacts = {item["id"]: item for item in directory["contacts"]} if self.voice_sync.enabled else {}
+        profiles = {p["id"]: p for p in self.history.profiles(compatible_only=False)}
+        fixed_profile, fixed_contact = bool(profile_id), bool(contact_id)
+        confirm = not (fixed_profile or fixed_contact)
+        if suggestion:
+            if suggestion.get("team"):
+                contact_id = suggestion["id"].split("/", 1)[1]
+            else:
+                profile_id = suggestion["id"]
+        if (contact_id and contact_id not in contacts) or (profile_id and profile_id not in profiles):
+            self.detail_notice.setText("Профиль или контакт недоступен. Повторите выбор.")
+            return
+        states = self.history.voice_sync_states()
+        links = {}
+        for key, item in profiles.items():
+            linked = {states[s]["contact"] for s, _ in item["samples"] if s in states
+                      and states[s]["scope"] == scope and states[s]["contact"] in contacts}
+            if len(linked) == 1:
+                links[key] = linked.pop()
+        speaker_name = document["names"].get(speaker, "")
+        if not profile_id and not contact_id and speaker_name:
+            matching = [key for key, p in profiles.items() if p["name"].casefold() == speaker_name.casefold()]
+            if len(matching) == 1:
+                profile_id = matching[0]
+            elif not matching:
+                matching = [key for key, c in contacts.items() if c["name"].casefold() == speaker_name.casefold()]
+                if len(matching) == 1:
+                    contact_id = matching[0]
+        if contact_id:
+            matching = [key for key, linked in links.items() if linked == contact_id]
+            if len(matching) == 1:
+                profile_id = matching[0]
+        elif profile_id:
+            contact_id = links.get(profile_id)
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Подтвердить участника" if confirm else "Добавить образец")
+        dialog.resize(660, 540)
+        layout = QVBoxLayout(dialog)
+        title = label_for(document, speaker)
+        layout.addWidget(text_label(f"{title} · фрагменты за всю запись", "sectionTitle"))
+        form = QFormLayout()
+        profile = QComboBox()
+        profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        profile.setAccessibleName("Профиль голоса")
+        profile.addItem("Создать голос", None)
+        for item in profiles.values():
+            profile.addItem(f'{item["name"]} · образцов {len(item["samples"])}', item["id"])
+        profile.setCurrentIndex(max(0, profile.findData(profile_id)))
+        profile.setEnabled(not fixed_profile)
+        name = QLineEdit(speaker_name)
+        name.setPlaceholderText("Имя участника")
+        form.addRow("Профиль", profile)
+        form.addRow("Имя", name)
         contact = QComboBox()
-        if self.voice_sync.enabled and contacts:
+        if contacts:
             companies = {item["id"]: item["name"] for item in directory["companies"]}
+            contact.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             contact.setAccessibleName("Контакт в справочнике")
             contact.addItem("Подобрать по имени", None)
             for item in sorted(contacts.values(), key=lambda row: row["name"].casefold()):
                 company = companies.get(item["company_id"], "")
                 contact.addItem(f'{item["name"]} · {company}', item["id"])
             form.addRow("Контакт", contact)
-            contact.currentIndexChanged.connect(lambda _: form.setRowVisible(name, contact.currentData() is None))
+            contact.setCurrentIndex(max(0, contact.findData(contact_id)))
+            contact.setEnabled(not fixed_contact)
         layout.addLayout(form)
-        layout.addWidget(text_label("Отметьте от 8 до 30 секунд чистой речи участника.", muted=True))
-        excerpts = QListWidget()
-        excerpts.setAccessibleName("Фрагменты голоса")
-        intervals = [[source, start, min(end, start + 30_000)] for source, start, end in intervals]
-        anchor = document["rows"][index]["start"] if index is not None else intervals[0][1]
-        closest = min(range(len(intervals)), key=lambda i: abs(intervals[i][1] - anchor))
-        defaults = set()
-        remaining = 30_000
-        for i in [*range(closest, len(intervals)), *range(closest - 1, -1, -1)]:
-            _, start, end = intervals[i]
-            if end - start <= remaining:
-                defaults.add(i)
-                remaining -= end - start
-        excerpts_text = {(row["source"], row["start"]): row["text"] for row in document["rows"]
-                         if row["speaker"] == speaker and not row.get("echo")}
-        for i, (source, start, end) in enumerate(intervals):
-            seconds = start // 1000
-            time = f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
-            quote = excerpts_text.get((source, start), "")
-            item = QListWidgetItem(f"{time}  ·  {(end - start) / 1000:.1f} с" + (f"  ·  {quote}" if quote else ""))
-            if quote:
-                item.setToolTip(escape(quote))
-            item.setCheckState(Qt.CheckState.Checked if i in defaults else Qt.CheckState.Unchecked)
-            excerpts.addItem(item)
-        excerpts.setCurrentRow(closest)
+        excerpts = VoiceExcerpts(document, speaker, intervals, index)
+        excerpts.preview.connect(self.play_excerpt)
         layout.addWidget(excerpts, 1)
-
-        def listen():
-            if excerpts.currentRow() >= 0:
-                self.play_excerpt(*intervals[excerpts.currentRow()])
-
-        layout.addWidget(action("Прослушать фрагмент", listen), 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(text_label(
-            "Голос сохранится в библиотеке. При привязке к контакту признаки голоса отправятся на сервер команды.",
-            muted=True,
-        ))
+        destination = text_label(muted=True)
+        layout.addWidget(destination)
         error = text_label(muted=True)
         layout.addWidget(error)
         buttons = QDialogButtonBox()
-        save = buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
+        save = buttons.addButton("Подтвердить и добавить образец" if confirm else "Добавить образец",
+                                 QDialogButtonBox.ButtonRole.AcceptRole)
         cancel = buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
         save.setObjectName("primary")
         layout.addWidget(buttons)
         selection = None
 
+        def update_selection():
+            save.setEnabled(excerpts.valid)
+            error.clear()
+
+        def update_target():
+            existing = profile.currentData() is not None
+            form.setRowVisible(name, not existing and not contact.currentData())
+            hint = "Имя появится у всех реплик участника. " if confirm else ""
+            if existing or fixed_contact:
+                hint += "Предыдущие образцы сохранятся. "
+            if contact.currentData():
+                hint += "Команда получит признаки голоса. Аудио останется на компьютере."
+            else:
+                hint += "При синхронизации с командой признаки голоса отправятся на сервер, если имя совпадёт с одним контактом."
+            destination.setText(hint)
+            error.clear()
+
+        def select_profile():
+            if contacts and not fixed_contact:
+                with QSignalBlocker(contact):
+                    contact.setCurrentIndex(max(0, contact.findData(links.get(profile.currentData()))))
+            update_target()
+
+        def select_contact():
+            linked = [key for key, value in links.items() if value == contact.currentData()]
+            if not fixed_profile:
+                with QSignalBlocker(profile):
+                    if len(linked) == 1:
+                        profile.setCurrentIndex(profile.findData(linked[0]))
+                    elif profile.currentData() in links:
+                        profile.setCurrentIndex(0)
+            update_target()
+
+        profile.currentIndexChanged.connect(select_profile)
+        contact.currentIndexChanged.connect(select_contact)
+        excerpts.changed.connect(update_selection)
+        update_selection()
+        update_target()
+
         def accept():
             nonlocal selection
-            selected = [interval for i, interval in enumerate(intervals)
-                        if excerpts.item(i).checkState() == Qt.CheckState.Checked]
+            selected = excerpts.selected
             try:
-                if not 8000 <= sum(end - start for _, start, end in selected) <= 30_000:
+                if not excerpts.valid:
                     raise ValueError("Выберите от 8 до 30 секунд речи.")
                 profile_id = profile.currentData()
                 contact_id = contact.currentData()
-                if contact_id and (scope != self.voice_sync.scope or not self.voice_sync.enabled
+                if scope != self.voice_sync.scope:
+                    raise ValueError("Учётная запись изменилась. Откройте окно заново.")
+                if contact_id and (not self.voice_sync.enabled
                                    or contacts[contact_id] not in self.team.directory["contacts"]):
                     raise ValueError("Контакт изменился или недоступен. Откройте окно заново.")
-                display_name = contacts[contact_id]["name"] if contact_id else name.text()
-                display_name = profile.currentText() if profile_id else clean_name(display_name)
-                selection = profile_id, display_name, selected, contact_id
+                if profile_id in links and contact_id != links[profile_id]:
+                    raise ValueError("Профиль связан с другим контактом. Проверьте выбор профиля и контакта.")
+                display_name = profiles[profile_id]["name"] if profile_id else name.text()
+                participant = clean_name(contacts[contact_id]["name"] if contact_id else display_name)
+                selection = profile_id, display_name if profile_id else participant, selected, contact_id, participant
             except ValueError as problem:
                 error.setText(str(problem))
                 return
@@ -475,20 +639,23 @@ class VoiceControls:
         save.clicked.connect(accept)
         cancel.clicked.connect(dialog.reject)
         dialog.exec()
+        dialog.deleteLater()
         self.stop_replica()
         if not selection:
             return
-        profile_id, display_name, selected, contact_id = selection
+        profile_id, display_name, selected, contact_id, participant = selection
 
         def work(task, progress):
             vectors, excerpts = self.runtime.speaker_vectors(
                 record, self.history, document, [speaker], task, progress, {speaker: selected},
             )
             if speaker not in vectors:
-                raise ValueError("Нужно не менее 8 секунд речи участника без эха и одновременных реплик.")
+                raise ValueError("Не удалось извлечь 8 секунд речи. Проверьте доступность исходной аудиодорожки.")
             task.check()
-            return self.history.save_sample(record, document["revision"], speaker, profile_id, display_name,
-                                            vectors[speaker], excerpts[speaker], sync_scope=scope, contact=contact_id)
+            self.history.save_sample(record, document["revision"], speaker, profile_id, display_name,
+                                     vectors[speaker], excerpts[speaker], sync_scope=scope, contact=contact_id,
+                                     confirm_as=participant if confirm else None)
+            return record.id, speaker, confirm
 
         self.start("voices_sample", work)
 

@@ -101,7 +101,7 @@ team_admin = TeamAdminSite()
 @admin.register(User, site=team_admin)
 class AccountAdmin(UserAdmin):
     change_password_form = ResetUserPassword
-    fieldsets = UserAdmin.fieldsets + (("Команда", {"fields": ("must_change_password",)}),)
+    fieldsets = UserAdmin.fieldsets + (("Команда", {"fields": ("must_change_password", "yandex_id")}),)
     list_display = ("username", "first_name", "last_name", "is_staff", "is_active", "must_change_password")
     actions = ("block_accounts",)
     verbose_name_plural = "Пользователи"
@@ -124,7 +124,8 @@ class AccountAdmin(UserAdmin):
         if request.user.is_superuser or obj is None:
             return sections
         return tuple((name, {**props, "fields": tuple(
-            field for field in props["fields"] if field not in {"is_superuser", "groups", "user_permissions", "is_staff"}
+            field for field in props["fields"]
+            if field not in {"is_superuser", "groups", "user_permissions", "is_staff", "yandex_id"}
         )}) for name, props in sections)
 
     def save_model(self, request, obj, form, change):
@@ -146,9 +147,9 @@ class AccountAdmin(UserAdmin):
 
 @admin.register(Device, site=team_admin)
 class DeviceAdmin(admin.ModelAdmin):
-    list_display = ("name", "account", "created", "expires")
+    list_display = ("name", "account", "yandex", "created", "expires")
     actions = ("revoke",)
-    readonly_fields = ("name", "account", "created", "expires")
+    readonly_fields = ("name", "account", "yandex", "created", "expires")
     fields = readonly_fields
 
     @admin.display(description="Пользователь")

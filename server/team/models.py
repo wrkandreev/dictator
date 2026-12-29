@@ -1,12 +1,23 @@
 from uuid import uuid4
 
-from django.contrib.auth.models import AbstractUser
+from django.contrib.auth.models import AbstractUser, Group
+from django.core.validators import RegexValidator
 from django.db import models, transaction
+from django.db.models.signals import m2m_changed, pre_delete
+from django.dispatch import receiver
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
 
 
+YANDEX_GROUP = "Вход через Яндекс ID"
+
+
 class User(AbstractUser):
+    yandex_id = models.CharField(
+        "ID пользователя Яндекса", max_length=32, unique=True, null=True, blank=True,
+        validators=[RegexValidator(r"\A[0-9]+\Z", "Укажите числовой ID пользователя.")],
+        help_text="Для входа нужен проверенный ID и группа «Вход через Яндекс ID». Очистка ID отзывает сеансы Яндекса.",
+    )
     must_change_password = models.BooleanField("Требуется смена пароля", default=False)
     auth_revision = models.PositiveIntegerField(default=0, editable=False)
     access_revision = models.PositiveBigIntegerField(default=0, editable=False)
@@ -24,6 +35,9 @@ class User(AbstractUser):
                 changed = {name for name in ("password", "is_active", "is_staff")
                            if (fields is None or name in fields) and getattr(prior, name) != getattr(self, name)}
                 revision_fields = set()
+                if any((fields is None or name in fields) and getattr(prior, name) != getattr(self, name)
+                       for name in ("email", "yandex_id", "must_change_password")):
+                    revoke_yandex([self.pk])
                 if changed & {"password", "is_active"}:
                     self.auth_revision = prior.auth_revision + 1
                     self.auth_token_set.all().delete()
@@ -40,11 +54,51 @@ class User(AbstractUser):
 
 class Device(models.Model):
     token = models.OneToOneField("knox.AuthToken", on_delete=models.CASCADE)
+    yandex = models.BooleanField("Яндекс ID", default=False, db_default=False)
     name = models.CharField(max_length=100)
     created = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
         return self.name
+
+
+class YandexLogin(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    secret_hash = models.CharField(max_length=64, unique=True)
+    device = models.CharField(max_length=100)
+    code = models.CharField(max_length=6)
+    expires = models.DateTimeField(db_index=True)
+    started = models.BooleanField(default=False)
+    # Set only after explicit approval in the initiating browser.
+    user = models.ForeignKey(User, null=True, on_delete=models.CASCADE)
+    auth_revision = models.PositiveIntegerField(null=True)
+
+
+def revoke_yandex(ids):
+    from knox.models import get_token_model
+
+    users = list(User.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", flat=True))
+    get_token_model().objects.filter(user_id__in=users, device__yandex=True).delete()
+    YandexLogin.objects.filter(user_id__in=users).delete()
+
+
+@receiver(m2m_changed, sender=User.groups.through)
+def remove_yandex_access(sender, instance, action, reverse, pk_set, **kwargs):
+    if action not in {"pre_remove", "pre_clear"}:
+        return
+    if reverse:
+        if instance.name == YANDEX_GROUP:
+            revoke_yandex(instance.user_set.all() if pk_set is None else pk_set)
+    else:
+        groups = instance.groups.filter(name=YANDEX_GROUP)
+        if (groups if pk_set is None else groups.filter(pk__in=pk_set)).exists():
+            revoke_yandex([instance.pk])
+
+
+@receiver(pre_delete, sender=Group)
+def delete_yandex_group(sender, instance, **kwargs):
+    if instance.name == YANDEX_GROUP:
+        revoke_yandex(instance.user_set.all())
 
 
 class LoginAttempts(models.Model):

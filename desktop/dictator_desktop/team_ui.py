@@ -3,6 +3,7 @@
 import socket
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from .speakers import EMBEDDING_VERSION
+from .ui import preference_section, preferences_page
 
 YES = QMessageBox.StandardButton.Yes
 
@@ -34,6 +36,8 @@ def packaged_server():
     if not getattr(sys, "frozen", False):
         return ""
     preset = Path(sys.executable).with_name("dictator-team-server.txt")
+    if sys.platform == "darwin" and not preset.is_file():
+        preset = preset.parent.parent / "Resources" / preset.name
     try:
         return preset.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
@@ -85,52 +89,142 @@ def save_dialog(parent, title, caption):
 
 class TeamControls:
     def build_team(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(38, 34, 38, 24)
-        layout.setSpacing(16)
-        layout.addWidget(text_label("Команда", "pageTitle"))
-        surface, box = card(page)
-        self.team_user = text_label("Подключите команду Тензум", "cardTitle")
-        box.addWidget(self.team_user)
-        self.team_form = QWidget(surface)
-        form = QFormLayout(self.team_form)
-        form.setContentsMargins(0, 0, 0, 0)
+        page, layout = preferences_page("Команда")
+        self.team_user = text_label(style="panelTitle")
+        self.team_server = text_label(style="small", muted=True)
+        self.team_logout = action("Выйти", self.leave_team, "danger")
+        self.account_panel, account = card(page)
+        profile = QHBoxLayout()
+        profile.addWidget(self.team_user, 1)
+        profile.addWidget(self.team_logout)
+        account.addLayout(profile)
+        account.addWidget(self.team_server)
+        layout.addWidget(self.account_panel)
+
+        self.team_form, box = preference_section(layout, "Подключение", "people")
         self.team_address = QLineEdit(self.team.base or self.settings.value("team/server", packaged_server(), type=str))
         self.team_address.setPlaceholderText("https://адрес-сервера")
+        self.team_address.setAccessibleName("Адрес сервера команды")
+        self.team_address.setClearButtonEnabled(True)
+        server = QHBoxLayout()
+        server.addWidget(text_label("Сервер"))
+        server.addWidget(self.team_address, 1)
+        box.addLayout(server)
+
+        modes = QFrame()
+        modes.setObjectName("switcher")
+        switcher = QHBoxLayout(modes)
+        switcher.setContentsMargins(3, 3, 3, 3)
+        switcher.setSpacing(2)
+        self.method_yandex = action("Яндекс ID", self.select_method, "method")
+        self.method_local = action("Логин и пароль", self.select_method, "method")
+        for item in (self.method_yandex, self.method_local):
+            item.setCheckable(True)
+            item.setAutoExclusive(True)
+            switcher.addWidget(item, 1)
+        box.addWidget(modes)
+        self.team_local = QWidget()
+        form = QFormLayout(self.team_local)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(10)
         self.team_login = QLineEdit(self.team.identity.get("username", ""))
         self.team_password = QLineEdit()
         self.team_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.team_password.returnPressed.connect(self.sign_in_team)
-        form.addRow("&Сервер", self.team_address)
         form.addRow("&Логин", self.team_login)
         form.addRow("&Пароль", self.team_password)
         form.addRow("", action("Войти", self.sign_in_team, "primary"))
-        box.addWidget(self.team_form)
-        self.team_health = text_label(muted=True)
+        box.addWidget(self.team_local)
+        self.team_browser = QWidget()
+        browser = QVBoxLayout(self.team_browser)
+        browser.setContentsMargins(0, 0, 0, 0)
+        browser.setSpacing(12)
+        browser.addWidget(text_label("Выберите рабочую почту в браузере и подтвердите вход на этом устройстве.",
+                                     muted=True))
+        self.yandex_button = action("Войти через Яндекс", self.start_yandex, "primary")
+        browser.addWidget(self.yandex_button, 0, Qt.AlignmentFlag.AlignLeft)
+        box.addWidget(self.team_browser)
+        self.method_yandex.setChecked(True)
+        self.select_method()
+
+        self.browser_panel, pending = preference_section(layout, "Подтверждение входа", "display")
+        self.pairing_code = text_label(style="loginCode")
+        self.pairing_code.setAccessibleName("Код подтверждения устройства")
+        pending.addWidget(self.pairing_code)
+        self.browser_cancel = action("Отменить вход", lambda: self.team.cancel_browser())
+        pending.addWidget(self.browser_cancel, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.team_check = action("Проверить", self.team.check, "back")
+        self.sync_panel, sync = preference_section(layout, "Синхронизация", "sync", self.team_check)
+        self.sync_summary = text_label(style="sectionTitle")
+        sync.addWidget(self.sync_summary)
         self.team_details = text_label(style="small", muted=True)
-        box.addWidget(self.team_health)
-        box.addWidget(self.team_details)
-        self.team_check = action("Проверить обновления", self.team.check)
-        self.team_update = action("Подтянуть изменения", self.team.update, "primary")
-        self.team_logout = action("Выйти", self.leave_team)
+        sync.addWidget(self.team_details)
+        self.team_update = action("Загрузить изменения", self.team.update, "primary")
         self.team_later = action("Позже", self.defer_team)
         row = QHBoxLayout()
-        for item in (self.team_update, self.team_later, self.team_check, self.team_logout):
-            row.addWidget(item)
+        row.addWidget(self.team_update)
+        row.addWidget(self.team_later)
         row.addStretch()
-        box.addLayout(row)
-        layout.addWidget(surface)
-
+        sync.addLayout(row)
+        self.team_health = text_label(muted=True)
+        layout.addWidget(self.team_health)
+        self.team_error = text_label(style="loginError")
+        layout.addWidget(self.team_error)
+        self.resources_panel, resources = preference_section(layout, "Данные команды", "book")
+        self.resource_counts = []
+        for title, target in (("Словари", self.glossary_page), ("Справочник", self.directory_page),
+                              ("Голоса", self.voices_page)):
+            line = QHBoxLayout()
+            line.addWidget(text_label(title, "sectionTitle"), 1)
+            count = text_label(muted=True)
+            self.resource_counts.append(count)
+            line.addWidget(count)
+            link = action("Открыть", lambda _, dest=target: self.navigate(dest), "back")
+            link.setAccessibleName("Открыть раздел «" + title + "»")
+            line.addWidget(link)
+            resources.addLayout(line)
+        self.team_hint = text_label("После входа Dictator загрузит общие словари и доступные контакты. "
+                                    "Записи и стенограммы останутся на этом компьютере.", "small", True)
+        layout.addWidget(self.team_hint)
         layout.addStretch()
         return page
+
+    def select_method(self):
+        local = self.method_local.isChecked()
+        self.team_local.setVisible(local)
+        self.team_browser.setVisible(not local)
+        if not local:
+            self.team_password.clear()
+        if hasattr(self, "team_error"):
+            self.team_error.hide()
+            self.team_health.hide()
+
+    def show_login_error(self, message):
+        self.team_health.hide()
+        self.team_error.setText(message)
+        self.team_error.show()
+
+    def start_yandex(self):
+        if self.team.busy:
+            return
+        if self.team.identity and self.team.drafts() and QMessageBox.question(
+            self, "Смена учётной записи", "При входе под другой учётной записью черновики прежней команды "
+            "будут удалены. Продолжить?",
+        ) != YES:
+            return
+        try:
+            self.team.start_browser(self.team_address.text().strip(), socket.gethostname()[:100] or "Dictator")
+        except ValueError as error:
+            self.show_login_error(str(error))
+            self.team_address.setFocus()
 
     def sign_in_team(self):
         if self.team.busy:
             return
         base, login, password = self.team_address.text().strip(), self.team_login.text().strip(), self.team_password.text()
         if not (base and login and password):
-            self.team_health.setText("Укажите адрес сервера, логин и пароль.")
+            self.show_login_error("Укажите адрес сервера, логин и пароль.")
             return
         different = self.team.identity and (
             self.team.identity["username"].casefold() != login.casefold() or self.team.base != base.rstrip("/")
@@ -154,7 +248,7 @@ class TeamControls:
         try:
             self.team.login(base, login, password, socket.gethostname()[:100], required)
         except ValueError as error:
-            self.team_health.setText(str(error))
+            self.show_login_error(str(error))
             return
         self.team_password.clear()
 
@@ -172,17 +266,36 @@ class TeamControls:
     def refresh_team(self):
         team = self.team
         online = bool(team.token)
+        pending = team.browser_login is not None
+        self.account_panel.setVisible(bool(team.identity) and not pending)
         if team.identity:
             self.team_user.setText(f"{team.state.get('team_name', 'Тензум')} · {team.identity['username']}")
+            self.team_server.setText(team.base)
             self.settings.setValue("team/server", team.base)
-        else:
-            self.team_user.setText("Подключите команду Тензум")
-        self.team_form.setVisible(not online)
+        self.team_logout.setEnabled(not team.busy)
+        self.team_form.setVisible(not online and not pending)
         self.team_form.setEnabled(not team.busy)
-        self.team_health.setText("Проверяем сервер…" if team.busy else (team.status or "Войдите под своей учётной записью."))
+        self.browser_panel.setVisible(pending)
+        self.pairing_code.setText((team.browser_login or {}).get("code", ""))
+        self.team_hint.setVisible(not online and not pending)
+        self.sync_panel.setVisible(online)
+        self.resources_panel.setVisible(online)
+        self.team_health.setText(team.status)
+        self.team_health.setVisible(not online and bool(team.status) and not team.error)
+        self.team_error.setText(team.error)
+        self.team_error.setVisible(bool(team.error))
+        if online:
+            self.sync_summary.setText("Синхронизация…" if team.busy else (
+                "Не удалось обновить данные" if team.error else team.status
+            ))
+            directory = team.directory
+            totals = (len(team.glossaries), len(directory["contacts"]), len(directory["profiles"]))
+            for count, value in zip(self.resource_counts, totals, strict=True):
+                count.setText(str(value))
         info = []
         if team.checked:
-            info.append(f"Последняя проверка {team.checked.replace('T', ' ')}")
+            checked = datetime.fromisoformat(team.checked).astimezone()
+            info.append(f"Последняя проверка {checked:%d.%m.%Y в %H:%M}")
         if online and team.cache.secure_failed:
             info.append("Защищённое хранилище недоступно. После закрытия потребуется новый вход.")
         if team.updates:
@@ -190,12 +303,11 @@ class TeamControls:
             info.append(f'Термины +{glossary.get("added", 0)} · изменено {glossary.get("changed", 0)} · '
                         f'удалено {glossary.get("removed", 0)} · изменения контактов {directory["changed_contacts"]}')
         self.team_details.setText("\n".join(info))
-        for button in (self.team_check, self.team_update, self.team_later, self.team_logout):
-            button.setVisible(online)
+        self.team_details.setVisible(bool(info))
+        for button in (self.team_check, self.team_update, self.team_later):
             button.setEnabled(not team.busy)
         self.team_later.setVisible(online and team.updates)
-        self.team_update.setEnabled(online and not team.busy and (team.updates or not team.glossaries))
-        self.team_logout.setVisible(bool(team.identity))
+        self.team_update.setVisible(online and (team.updates or team.glossary_catalog is None))
         notice_revision = (team.state.get("glossary", {}).get("revision"),
                            team.state.get("directory", {}).get("revision"))
         self.team_notice.setVisible(online and team.updates and notice_revision != getattr(self, "deferred_team", None))
@@ -425,7 +537,7 @@ class TeamControls:
         if getattr(self, "voice_document", None):
             self.render_voice_text()
 
-    def confirm_team_match(self, speaker, match, document):
+    def confirm_team_match(self, speaker, match, document, *, with_sample=False, index=None):
         record = self.records.get(self.selected)
         if not self.team.token or not record:
             self.clear_team_matches()
@@ -440,6 +552,10 @@ class TeamControls:
                 self.clear_team_matches()
                 self.team.check()
                 self.team_share_problem("Профиль обновлён или отозван. Повторите сравнение.")
+                return
+            if with_sample:
+                if self.task is None:
+                    self.remember_voice(speaker, index, suggestion=match)
                 return
             updated = deepcopy(document)
             updated["names"][speaker] = match["name"]

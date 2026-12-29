@@ -17,6 +17,8 @@ else:
 MIC_LABELS = {"mic": "Микрофон", "self": "Я", "room": "Микрофон"}
 SOURCE_LABELS = {"mic": "Микрофон", "output": "Звук компьютера", "mixed": "Не определён"}
 UNKNOWN = "unknown"
+MIN_SAMPLE_MS = 8_000
+MAX_SAMPLE_MS = 30_000
 EMBEDDING_VERSION = "ecapa-voxceleb-fp16-4393ad2a"
 DIARIZATION_VERSION = "nemotron-3-q8_0-dfb4385f"
 
@@ -161,29 +163,66 @@ def echo_candidates(rows: list) -> list:
     return result
 
 
-def clean_intervals(document: dict, speaker: str, *, role=None, limit_ms=30_000) -> list[list]:
-    """Collect single-speaker excerpts from one source."""
-    selected = []
-    duration = 0
+def _uncontested(start, end, blocked):
+    """Subtract overlapping ranges without discarding the rest of the utterance."""
+    for left, right in sorted(blocked):
+        if left >= end or start >= end:
+            break
+        if left > start:
+            yield start, left
+        start = max(start, right)
+    if start < end:
+        yield start, end
+
+
+def sample_duration(intervals) -> int:
+    return sum(end - start for _, start, end in intervals)
+
+
+def clean_intervals(document: dict, speaker: str, *, role=None, limit_ms=MAX_SAMPLE_MS) -> list[list]:
+    """Collect solo speech throughout the recording, retaining each excerpt's track."""
+    if speaker == UNKNOWN:
+        return []
+    candidates = []
+    obstacles = defaultdict(list)
+    for other in document["rows"]:
+        if other["speaker"] != speaker or other.get("echo"):
+            obstacles[other["source"]].append((other["start"], other["end"]))
     for row in document["rows"]:
         if row["speaker"] != speaker or row.get("echo"):
             continue
         source, start, end = row["source"], row["start"], row["end"]
         if role is not None and role != source:
             continue
-        if any(other["start"] < end and other["end"] > start and other["speaker"] != speaker
-               and not other.get("echo") for other in document["rows"]):
+        # A microphone transcript can overlap the entire remote speaker's turn.
+        # Embeddings are extracted from the individual FLAC, never the mix.
+        blocked = [(a, b) for a, b in obstacles[source] if a < end and b > start]
+        spans = [(start, end)]
+        if turns := document["turns"].get(source):
+            hits = [(max(a, start), min(b, end), voice) for a, b, voice in turns if a < end and b > start]
+            voices = {voice for _, _, voice in hits}
+            # A user can reassign a whole solo utterance to a manual speaker.
+            if len(voices) == 1:
+                spans = [(a, b) for a, b, _ in hits]
+            else:
+                spans = [(a, b) for a, b, v in hits if f"{source}-{v}" == speaker]
+                blocked.extend((a, b) for a, b, v in hits if f"{source}-{v}" != speaker)
+        for left, right in sorted(spans):
+            for a, b in _uncontested(left, right, blocked):
+                candidates.append((a, b, source))
+    # A participant can be reassigned across tracks. Count concurrent speech
+    # once, and apply the duration budget to the aggregate, even for short replies.
+    selected = []
+    duration = 0
+    for start, end, source in sorted(candidates):
+        if selected:
+            start = max(start, selected[-1][2])
+        if limit_ms is not None:
+            end = min(end, start + limit_ms - duration)
+        if end <= start:
             continue
-        voices = {voice for a, b, voice in document["turns"].get(source, []) if a < end and b > start}
-        if len(voices) > 1:
-            continue
-        start = max(start, selected[-1][2]) if selected else start
-        length = end - start if limit_ms is None else min(end - start, limit_ms - duration)
-        if length < 400:
-            continue
-        role = source
-        selected.append([source, start, start + length])
-        duration += length
+        selected.append([source, start, end])
+        duration += end - start
         if duration == limit_ms:
             break
     return selected

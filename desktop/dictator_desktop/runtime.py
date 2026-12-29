@@ -20,12 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from dictator_desktop import mac_capture
 from dictator_desktop.glossary import (
     DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, PERSONAL_GLOSSARY_FILENAME, GlossaryMatcher, combine_glossaries, read_glossary,
 )
 from dictator_desktop.history import History, Recording
 from dictator_desktop.speakers import (
-    DIARIZATION_VERSION, UNKNOWN, clean_intervals, digest, echo_candidates, export, make_document, suggest,
+    DIARIZATION_VERSION, MIN_SAMPLE_MS, UNKNOWN, clean_intervals, digest, echo_candidates, export, make_document,
+    sample_duration, suggest,
 )
 
 
@@ -113,6 +115,7 @@ class SpeakerPreview:
 class Task:
     def __init__(self):
         self.cancelled = threading.Event()
+        self.capture_pause = threading.Event()
         self.glossary_snapshot = None
         self.team_glossary_revision = None
         self.lock = threading.Lock()
@@ -133,6 +136,12 @@ class Task:
 
     def set_paused(self, paused: bool) -> bool:
         with self.lock:
+            if sys.platform == "darwin" and self.process is None:
+                if paused:
+                    self.capture_pause.set()
+                else:
+                    self.capture_pause.clear()
+                return True
             process = self.process
             if process is None or process.stdin is None or process.poll() is not None:
                 return False
@@ -521,7 +530,6 @@ class Runtime:
         return SpeakerPreview(record, document, old["revision"] if old else None, checksum)
 
     def speaker_vectors(self, record, history, document, speakers, task, progress, selected_intervals=None):
-        requests = {}
         excerpts = {}
         for speaker in speakers:
             if speaker == UNKNOWN:
@@ -529,27 +537,25 @@ class Runtime:
             intervals = (selected_intervals or {}).get(speaker)
             if intervals is None:
                 intervals = clean_intervals(document, speaker)
-            if sum(end - start for _, start, end in intervals) >= 8000:
-                role = intervals[0][0]
-                requests.setdefault(role, {})[speaker] = [[start, end] for _, start, end in intervals]
+            if sample_duration(intervals) >= MIN_SAMPLE_MS:
                 excerpts[speaker] = intervals
-        if not requests:
+        if not excerpts:
             return {}, {}
         sources, _ = self.voice_sources(record, history, document, task)
+        needed = {role for intervals in excerpts.values() for role, _, _ in intervals}
+        if not needed.issubset(sources):
+            raise ValueError("Исходная аудиодорожка недоступна. Проверьте запись или выберите другие фрагменты.")
         model = self.prepare_voice_model(task, progress, profiles=True)
-        vectors = {}
         with tempfile.TemporaryDirectory(prefix="voice-samples-", dir=self.tools) as directory:
             directory = Path(directory)
-            for role, request in requests.items():
-                if role not in sources:
-                    continue
-                audio, spec, result = [directory / f"{role}{suffix}" for suffix in (".wav", ".json", ".result")]
-                self.normalize_audio(sources[role], audio, task)
-                spec.write_text(json.dumps(request), encoding="utf-8")
-                task.run([str(self.python), str(self.voice_worker), "embed", str(model), str(audio),
-                          str(spec), str(result)], self.env,
-                         self.worker_progress(progress, "Сравнение голосов"), idle_timeout=120)
-                vectors.update(json.loads(result.read_text(encoding="utf-8")))
+            for role in sorted(needed):
+                self.normalize_audio(sources[role], directory / f"{role}.wav", task)
+            spec, result = directory / "samples.json", directory / "vectors.json"
+            spec.write_text(json.dumps(excerpts), encoding="utf-8")
+            task.run([str(self.python), str(self.voice_worker), "embed", str(model), str(directory),
+                      str(spec), str(result)], self.env,
+                     self.worker_progress(progress, "Сравнение голосов"), idle_timeout=120)
+            vectors = json.loads(result.read_text(encoding="utf-8"))
         return vectors, excerpts
 
     def voice_suggestions(self, record, history, document, task, progress, profiles=None):
@@ -674,6 +680,9 @@ class Runtime:
         return transcript.stat().st_size != 0
 
     def meeting_devices(self, task: Task) -> dict:
+        if sys.platform == "darwin":
+            task.check()
+            return mac_capture.devices()
         lines = []
         task.run([str(self.python), str(self.capture_worker), "devices"], self.env, lines.append)
         if not lines:
@@ -696,16 +705,20 @@ class Runtime:
         self.pending_meeting.mkdir(exist_ok=True)
         (self.pending_meeting / "session.json").write_text(json.dumps({
             "id": uuid4().hex, "started_at": datetime.now().astimezone().isoformat(),
-            "voices": list(self.voice_options),
+            "voices": list(self.voice_options), "single_source": sys.platform == "darwin" and "off" in (microphone, speaker),
         }), encoding="utf-8")
 
         warning = ""
         try:
-            task.run([
-                str(self.python), str(self.capture_worker), "record", "--",
-                str(self.pending_meeting), microphone, speaker,
-            ], self.env, lambda line: capture_event(json.loads(line)), stop=stop)
-        except ProcessError as error:
+            if sys.platform == "darwin":
+                warning = mac_capture.capture(self.pending_meeting, microphone, speaker, stop, task.capture_pause,
+                                              task, capture_event)
+            else:
+                task.run([
+                    str(self.python), str(self.capture_worker), "record", "--",
+                    str(self.pending_meeting), microphone, speaker,
+                ], self.env, lambda line: capture_event(json.loads(line)), stop=stop)
+        except (ProcessError, mac_capture.CaptureError) as error:
             if not self.has_pending_meeting():
                 raise
             warning = f"Запись прервалась. Сохранена её доступная часть.\n\n{error}"
@@ -728,7 +741,7 @@ class Runtime:
         ]
         if not tracks:
             raise ValueError("В записи нет аудио.")
-        if len(tracks) == 1 and not warning:
+        if len(tracks) == 1 and not warning and not session.get("single_source"):
             warning = "Сохранён звук только с одного устройства."
         progress("Сохранение аудиозаписи", None)
         command = [str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]

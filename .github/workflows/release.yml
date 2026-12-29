@@ -21,6 +21,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          if [[ "$(jq -r '.object.type' <<< "$tag")" == tag ]]; then
+            tag_id=$(jq -r '.object.sha' <<< "$tag")
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_id" --jq .message > "$RUNNER_TEMP/notes.md"
+          else
+            git log -1 --format=%B > "$RUNNER_TEMP/notes.md"
+          fi
+
+          # A release tag can pin a signed Mac build from a separate Apple Silicon host.
+          mac_sha=$(sed -nE 's/^([a-f0-9]{64})  Dictator-macOS-arm64\.zip$/\1/p' "$RUNNER_TEMP/notes.md")
           source_sha=$(git log -1 --format=%H -- desktop .github/workflows/desktop.yml)
           run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/desktop.yml/runs?head_sha=$source_sha&event=push&per_page=1" \
             --jq '.workflow_runs[0].id // empty')
@@ -40,6 +50,9 @@ jobs:
           mkdir -p packages
           artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts")
           for platform in Windows-x64 Linux-x64 macOS-arm64; do
+            if [[ "$platform" == macOS-arm64 && -n "$mac_sha" ]]; then
+              continue
+            fi
             if ! grep -Fxq "$platform" <<< "$passed"; then
               continue
             fi
@@ -56,6 +69,23 @@ jobs:
               macOS-arm64) unzip -j "$archive" "$name.zip" -d packages ;;
             esac
           done
+          if [[ -n "$mac_sha" ]]; then
+            ref="refs/remotes/origin/staging/macos-$GITHUB_REF_NAME"
+            [[ "$(git rev-parse "$ref^")" == "$(git rev-parse HEAD)" ]]
+            zip=packages/Dictator-macOS-arm64.zip
+            git show "$ref:Dictator-macOS-arm64.zip" > "$zip"
+            echo "$mac_sha  $zip" | sha256sum --check
+            unzip -tq "$zip"
+            unzip -p "$zip" Dictator.app/Contents/Info.plist > "$RUNNER_TEMP/Info.plist"
+            python3 - "$RUNNER_TEMP/Info.plist" "$GITHUB_REF_NAME" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              version = plistlib.load(f)["CFBundleShortVersionString"]
+          if "v" + version != sys.argv[2]:
+              sys.exit(f"Unexpected macOS version {version}")
+          PY
+          fi
+          (cd packages && sha256sum Dictator-* > SHA256SUMS.txt)
       - name: Publish the release with its packages
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,13 +96,6 @@ jobs:
             exit 0
           fi
           if [[ -z "$draft" ]]; then
-            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
-            if [[ "$(jq -r '.object.type' <<< "$tag")" == tag ]]; then
-              tag_id=$(jq -r '.object.sha' <<< "$tag")
-              gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_id" --jq .message > "$RUNNER_TEMP/notes.md"
-            else
-              git log -1 --format=%B > "$RUNNER_TEMP/notes.md"
-            fi
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file "$RUNNER_TEMP/notes.md" \
               --title "Dictator $GITHUB_REF_NAME"
           fi

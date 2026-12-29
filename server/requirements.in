@@ -4,3 +4,5 @@ django-rest-knox>=6,<7
 psycopg[binary]>=3.2,<4
 gunicorn>=23,<26
 drf-spectacular>=0.28,<1
+Authlib>=1.10,<2
+requests>=2.32,<3

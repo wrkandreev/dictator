@@ -3,7 +3,8 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QHeaderView, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QAbstractItemView, QApplication, QFrame, QHeaderView, QHBoxLayout, QLabel, QScrollArea, QStyle,
+    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 
@@ -65,6 +66,14 @@ QLabel[muted="true"] { color: #53645e; }
 QLabel#pageTitle { font-size: 30px; font-weight: 700; }
 QLabel#cardTitle { font-size: 21px; font-weight: 600; }
 QLabel#sectionTitle { font-size: 15px; font-weight: 600; }
+QLabel#panelTitle { font-size: 17px; font-weight: 600; }
+QLabel#panelIcon { background: #e7f2eb; border-radius: 9px; }
+QLabel#loginCode { font-size: 30px; font-weight: 700; color: #28564a; letter-spacing: 5px; }
+QLabel#loginError { color: #a53131; }
+QFrame#switcher { background: #eef3ef; border-radius: 10px; }
+QPushButton#method { background: transparent; border-color: transparent; color: #53645e; padding: 7px; }
+QPushButton#method:checked { background: white; color: #21483e; border-color: #d3e2d9; }
+QPushButton#method:focus { border-color: #4b7869; }
 QLabel#small { font-size: 12px; }
 QLabel#percent { color: #28564a; font-weight: 600; }
 QFrame#rail { background: #182b26; }
@@ -219,6 +228,12 @@ def fill_catalog_table(table, rows, selected=None):
 
 
 STROKES = {
+    "people": (((9, 4), (6, 6), (6, 10), (9, 12), (12, 10), (12, 6), (9, 4)),
+               ((2, 20), (2, 18), (5, 15), (13, 15), (16, 18), (16, 20)),
+               ((16, 5), (18, 7), (18, 10), (16, 12)), ((18, 15), (21, 17), (21, 20))),
+    "display": (((3, 4), (21, 4), (21, 17), (3, 17), (3, 4)), ((12, 17), (12, 21)), ((8, 21), (16, 21))),
+    "sync": (((3, 10), (5, 6), (9, 4), (14, 4), (18, 6), (20, 10)), ((15, 10), (20, 10), (20, 5)),
+             ((21, 14), (19, 18), (15, 20), (10, 20), (6, 18), (4, 14)), ((9, 14), (4, 14), (4, 19))),
     "settings": (((3, 6), (7, 6)), ((11, 6), (21, 6)), ((7, 4), (11, 4), (11, 8), (7, 8), (7, 4)),
                  ((3, 12), (14, 12)), ((18, 12), (21, 12)), ((14, 10), (18, 10), (18, 14), (14, 14), (14, 10)),
                  ((3, 18), (6, 18)), ((10, 18), (21, 18)), ((6, 16), (10, 16), (10, 20), (6, 20), (6, 16))),
@@ -245,6 +260,73 @@ STROKES = {
 
 def application_icon() -> QIcon:
     return QIcon(str(Path(__file__).with_name("icons") / "app.png"))
+
+
+def tray_icon(variant="white") -> QIcon:
+    if variant == "app":
+        return application_icon()
+    result = QIcon()
+    for size in (16, 18, 20, 22, 24, 32, 36, 40, 44, 48, 64):
+        image = QPixmap(size, size)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(INK if variant == "dark" else SURFACE))
+        width = round(size / 7)
+        for i, fraction in enumerate((.38, .68, 1, .52)):
+            height = round((size - 2) * fraction)
+            left = round((i + .5) * size / 4 - width / 2)
+            painter.drawRoundedRect(QRectF(left, (size - height) / 2, width, height), width / 2, width / 2)
+        painter.end()
+        result.addPixmap(image)
+    return result
+
+
+def preferences_page(title):
+    page = QWidget()
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(38, 30, 28, 16)
+    outer.setSpacing(18)
+    heading = QLabel(title)
+    heading.setObjectName("pageTitle")
+    outer.addWidget(heading)
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    content = QWidget()
+    content.setMaximumWidth(980)
+    layout = QVBoxLayout(content)
+    layout.setContentsMargins(0, 0, 10, 8)
+    layout.setSpacing(14)
+    scroll.setWidget(content)
+    outer.addWidget(scroll, 1)
+    return page, layout
+
+
+def preference_section(layout, title, symbol, action=None):
+    panel = QFrame()
+    panel.setObjectName("surface")
+    column = QVBoxLayout(panel)
+    column.setContentsMargins(21, 16, 21, 18)
+    column.setSpacing(12)
+    header = QHBoxLayout()
+    header.setSpacing(10)
+    glyph = QLabel()
+    glyph.setFixedSize(32, 32)
+    glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    glyph.setObjectName("panelIcon")
+    glyph.setPixmap(icon(symbol).pixmap(21))
+    header.addWidget(glyph)
+    heading = QLabel(title)
+    heading.setObjectName("panelTitle")
+    header.addWidget(heading, 1)
+    if action is not None:
+        header.addWidget(action)
+    column.addLayout(header)
+    layout.addWidget(panel)
+    return panel, column
 
 
 def icon(name: str, color: str = ACCENT) -> QIcon:

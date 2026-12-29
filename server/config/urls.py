@@ -1,11 +1,17 @@
 from django.urls import path
-from team import api
+from team import api, yandex
 from team.admin import team_admin
 
 urlpatterns = [
     path("admin/", team_admin.urls),
     path("health/ready", api.HealthView.as_view()),
     path("api/v1/sessions", api.SessionView.as_view()),
+    path("api/v1/sessions/yandex", yandex.Start.as_view()),
+    path("api/v1/sessions/yandex/poll", yandex.Poll.as_view()),
+    path("auth/yandex/callback/", yandex.callback, name="yandex_callback"),
+    path("auth/yandex/approve/", yandex.confirmation, name="yandex_confirmation"),
+    path("auth/yandex/confirm/", yandex.confirm, name="yandex_confirm"),
+    path("auth/yandex/<uuid:pk>/", yandex.begin, name="yandex_begin"),
     path("api/v1/sessions/current", api.CurrentSession.as_view()),
     path("api/v1/password/change", api.ChangePassword.as_view()),
     path("api/v1/state", api.StateView.as_view()),

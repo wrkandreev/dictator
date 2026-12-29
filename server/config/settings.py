@@ -91,3 +91,7 @@ elif LOCAL:
                              "NAME": os.getenv("DICTATOR_SQLITE_PATH", str(BASE_DIR / "dev.sqlite3"))}}
 else:
     raise ImproperlyConfigured("Set DICTATOR_DB_HOST.")
+
+# Enable the browser flow only when the operator supplies both OAuth credentials.
+YANDEX_CLIENT_ID = os.getenv("DICTATOR_YANDEX_CLIENT_ID", "")
+YANDEX_CLIENT_SECRET = os.getenv("DICTATOR_YANDEX_CLIENT_SECRET", "")

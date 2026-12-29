@@ -48,6 +48,10 @@ class DirectoryControls:
         footer.addWidget(self.directory_voice_status)
         self.directory_voice = action("Привязать голос…", self.assign_directory_voice)
         footer.addWidget(self.directory_voice)
+        self.directory_sample = action("Добавить образец…", lambda: self.add_voice_sample(
+            contact_id=catalog_selection(self.directory_people),
+        ), "primary")
+        footer.addWidget(self.directory_sample)
         layout.addLayout(footer)
         self.directory_selection = None
         self.directory_search.textChanged.connect(self.render_directory)
@@ -104,6 +108,8 @@ class DirectoryControls:
         contact = catalog_selection(self.directory_people)
         available = bool(contact and self.voice_sync.enabled)
         self.directory_voice.setVisible(available)
+        self.directory_sample.setVisible(available)
+        self.directory_sample.setEnabled(self.task is None)
         self.directory_voice_status.setVisible(available)
         if available:
             count = sum(item["contact_id"] == contact for item in self.team.directory["profiles"])
@@ -136,8 +142,8 @@ class DirectoryControls:
                 samples.addItem(f'{profile["name"]} · {source}', sample)
         if samples.count() == 1:
             QMessageBox.information(self, "Привязать голос",
-                                    "Нет свободных образцов. В стенограмме нажмите на имя рядом с репликой, "
-                                    "выберите «Сохранить голос» и укажите контакт.")
+                                    "Нет свободных образцов. Чтобы выбрать фрагменты из встречи, "
+                                    "нажмите «Добавить образец…» в справочнике.")
             return
         dialog, form, save, status = save_dialog(self, "Привязать голос", "Привязать")
         company = next(item for item in directory["companies"] if item["id"] == contact["company_id"])

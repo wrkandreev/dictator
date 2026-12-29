@@ -6,6 +6,18 @@ attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
+authlib==1.10.0
+    # via -r server/requirements.in
+certifi==2026.11.20
+    # via requests
+cffi==2.1.1
+    # via cryptography
+charset-normalizer==3.5.3
+    # via requests
+cryptography==51.0.1
+    # via
+    #   authlib
+    #   joserfc
 django==5.2.20
     # via
     #   -r server/requirements.in
@@ -23,8 +35,12 @@ drf-spectacular==0.30.0
     # via -r server/requirements.in
 gunicorn==25.3.0
     # via -r server/requirements.in
+idna==3.22
+    # via requests
 inflection==0.6.1
     # via drf-spectacular
+joserfc==1.8.0
+    # via authlib
 jsonschema==4.26.0
     # via drf-spectacular
 jsonschema-specifications==2025.9.1
@@ -35,12 +51,16 @@ psycopg==3.3.11
     # via -r server/requirements.in
 psycopg-binary==3.3.11
     # via psycopg
+pycparser==3.12
+    # via cffi
 pyyaml==6.0.5
     # via drf-spectacular
 referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
+requests==2.34.2
+    # via -r server/requirements.in
 rpds-py==2026.12.2
     # via
     #   jsonschema
@@ -49,7 +69,10 @@ sqlparse==0.6.1
     # via django
 typing-extensions==4.16.0
     # via
+    #   authlib
     #   psycopg
     #   referencing
 uritemplate==4.2.0
     # via drf-spectacular
+urllib3==2.8.1
+    # via requests

@@ -39,6 +39,8 @@ class VoiceLibrary:
         toolbar.addWidget(self.voice_search, 1)
         self.voice_team_link = action("Подключить команду", lambda: self.navigate(self.team_page))
         toolbar.addWidget(self.voice_team_link)
+        self.voice_add_sample = action("Добавить образец…", self.add_library_sample, "primary")
+        toolbar.addWidget(self.voice_add_sample)
         layout.addLayout(toolbar)
 
         self.saved_voices = catalog_table("Знакомые голоса", ("Имя", "Компания", "Образцы", "Статус"))
@@ -139,11 +141,18 @@ class VoiceLibrary:
         fill_catalog_table(self.saved_voices, rows)
         self.voices_empty.setText(
             "По этому запросу ничего не найдено." if query else
-            "Чтобы добавить голос, откройте запись, нажмите на имя рядом с репликой и выберите «Сохранить голос»."
+            "Откройте запись, нажмите на имя рядом с репликой и выберите «Подтвердить и добавить образец»."
         )
         self.voices_empty.setVisible(not rows)
         self.voice_team_link.setVisible(not self.team.token)
         self.fill_voice_samples()
+
+    def add_library_sample(self):
+        key = catalog_selection(self.saved_voices)
+        if key and key.startswith("team:"):
+            self.add_voice_sample(contact_id=key.removeprefix("team:"))
+        elif key:
+            self.add_voice_sample(profile_id=key)
 
     def fill_voice_samples(self, *_):
         selected = self.saved_samples.currentData()
@@ -160,6 +169,8 @@ class VoiceLibrary:
     def update_voice_library_actions(self, *_):
         idle = self.task is None
         sample = self.saved_samples.currentData()
+        key = catalog_selection(self.saved_voices)
+        self.voice_add_sample.setEnabled(bool(idle and key and (sample or self.voice_sync.enabled)))
         self.voice_rename.setEnabled(idle and bool(sample))
         self.voice_delete.setEnabled(idle and bool(sample))
         self.voice_source.setEnabled(bool(sample))

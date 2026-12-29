@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -194,8 +195,16 @@ class History:
             ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def speaker_record_ids(self) -> list[str]:
+        with closing(sqlite3.connect(self.database)) as db:
+            return [row[0] for row in db.execute("""
+                SELECT r.id FROM recordings r JOIN speaker_transcripts t ON t.recording_id = r.id
+                ORDER BY r.created_at DESC, r.rowid DESC
+            """)]
+
     def publish_speakers(self, record: Recording, document: dict, expected: str | None,
-                         *, overwrite=False, invalidate_samples=False) -> dict:
+                         *, overwrite=False, invalidate_samples=False,
+                         add_sample: Callable[[sqlite3.Connection], None] | None = None) -> dict:
         path = self.transcripts / record.transcript_name
         payload = export(document)
         if not document["rows"]:
@@ -229,6 +238,7 @@ class History:
                                 (record.id,)).fetchone()
             if not active or json.loads(active[0])[0] != serialized:
                 raise ValueError("Операция замены уже завершилась. Откройте запись снова.")
+            db.execute("SAVEPOINT publish")
             try:
                 if (digest(path) if path.is_file() else None) != previous_checksum:
                     raise ValueError("TXT изменился во время сохранения.")
@@ -243,10 +253,13 @@ class History:
                         temporary.unlink(missing_ok=True)
                         raise
                 try:
+                    if add_sample:
+                        add_sample(db)
                     temporary.replace(path)
                 finally:
                     temporary.unlink(missing_ok=True)
-            except (OSError, ValueError):
+            except (OSError, ValueError, sqlite3.Error):
+                db.execute("ROLLBACK TO publish")
                 db.execute("DELETE FROM speaker_publications WHERE recording_id = ?", (record.id,))
                 db.commit()
                 raise
@@ -312,34 +325,56 @@ class History:
         with closing(sqlite3.connect(self.database)) as db:
             return db.execute("SELECT 1 FROM voice_samples WHERE recording_id = ?", (identifier,)).fetchone() is not None
 
+    def sampled_speakers(self, identifier: str) -> set[str]:
+        with closing(sqlite3.connect(self.database)) as db:
+            return {row[0] for row in db.execute(
+                "SELECT DISTINCT speaker FROM voice_samples WHERE recording_id = ?", (identifier,),
+            )}
+
     def save_sample(self, record: Recording, revision: str, speaker: str, profile: str | None,
                     name: str, vector: list, intervals: list, *, sync_scope: str | None = None,
-                    contact: str | None = None) -> str:
+                    contact: str | None = None, confirm_as: str | None = None) -> str:
         if contact and not sync_scope:
             raise ValueError("Для привязки голоса войдите в команду.")
         sample = uuid4().hex
-        with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+        key = profile or uuid4().hex
+
+        def insert(db):
             self._require_record(db, record)
             document = db.execute("SELECT document FROM speaker_transcripts WHERE recording_id = ?",
                                   (record.id,)).fetchone()
             if not document or json.loads(document[0])["revision"] != revision:
                 raise ValueError("Разметка уже изменилась.")
             if profile is None:
-                profile = uuid4().hex
-                db.execute("INSERT INTO voice_profiles VALUES (?, ?)", (profile, name))
-            elif not db.execute("SELECT 1 FROM voice_profiles WHERE id = ?", (profile,)).fetchone():
+                db.execute("INSERT INTO voice_profiles VALUES (?, ?)", (key, name))
+            elif not db.execute("SELECT 1 FROM voice_profiles WHERE id = ? AND name = ?", (key, name)).fetchone():
                 raise ValueError("Профиль больше не существует.")
-            db.execute("DELETE FROM voice_samples WHERE profile_id = ? AND recording_id = ? AND speaker = ?",
-                       (profile, record.id, speaker))
+            previous = db.execute("""
+                SELECT intervals FROM voice_samples
+                WHERE profile_id = ? AND recording_id = ? AND speaker = ? AND version = ?
+            """, (key, record.id, speaker, EMBEDDING_VERSION))
+            if any(json.loads(row[0]) == intervals for row in previous):
+                raise ValueError("Эти фрагменты уже сохранены в профиле. Выберите другие реплики.")
             db.execute("INSERT INTO voice_samples VALUES (?, ?, ?, ?, ?, ?, ?)", (
-                sample, profile, record.id, speaker, EMBEDDING_VERSION,
+                sample, key, record.id, speaker, EMBEDDING_VERSION,
                 json.dumps(vector), json.dumps(intervals),
             ))
             self._drop_empty_profiles(db)
             if sync_scope is not None:
                 db.execute("INSERT INTO voice_sync (sample, scope, contact) VALUES (?, ?, ?)",
                            (sample, sync_scope, contact))
+
+        if confirm_as is not None:
+            document = self.speaker_document(record.id)
+            if not document or document["revision"] != revision or speaker not in document["labels"]:
+                raise ValueError("Разметка уже изменилась.")
+            document["names"][speaker] = clean_name(confirm_as)
+            document["plain"] = False
+            self.publish_speakers(record, document, revision, add_sample=insert)
+        else:
+            with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                insert(db)
         return sample
 
     def voice_sync_states(self) -> dict:

@@ -4,7 +4,7 @@ from uuid import UUID
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .speakers import EMBEDDING_VERSION
+from .speakers import EMBEDDING_VERSION, sample_duration
 
 
 class VoiceSync(QObject):
@@ -114,7 +114,7 @@ class VoiceSync(QObject):
 
             self.team.request("PUT", f"voices/samples/{UUID(identifier)}", saved, token=self.team.token, failed=failed,
                               data={"contact_id": contact_id, "model_version": sample["version"],
-                                    "duration_ms": sum(end - start for _, start, end in sample["intervals"]),
+                                    "duration_ms": sample_duration(sample["intervals"]),
                                     "vector": sample["vector"]})
 
         def load(value, *_):

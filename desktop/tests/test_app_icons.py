@@ -76,5 +76,8 @@ class IconTests(unittest.TestCase):
         self.assertEqual(info["CFBundleIdentifier"], APP_ID)
         self.assertEqual(info["CFBundleShortVersionString"], VERSION)
         self.assertEqual(info["CFBundleVersion"], VERSION)
+        self.assertTrue(info["NSMicrophoneUsageDescription"])
+        self.assertTrue(info["NSAudioCaptureUsageDescription"])
+        self.assertTrue((contents / "Frameworks/libDictatorAudio.dylib").is_file())
         icon = contents / "Resources" / info["CFBundleIconFile"]
         self.assertEqual(icon.read_bytes(), (ASSETS / "AppIcon.icns").read_bytes())

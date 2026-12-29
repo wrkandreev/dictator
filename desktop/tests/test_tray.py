@@ -8,7 +8,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from dictator_desktop.app import DictatorWindow
-from dictator_desktop.ui import application_icon
+from dictator_desktop.ui import application_icon, tray_icon
 
 
 class TrayWindow(DictatorWindow):
@@ -27,7 +27,7 @@ class FakeTray(QSystemTrayIcon):
         pass
 
 
-@unittest.skipUnless(sys.platform in {"linux", "win32"}, "tray recording is available on Linux and Windows")
+@unittest.skipUnless(sys.platform in {"linux", "win32", "darwin"}, "Tray recording is unavailable")
 class TrayTests(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
@@ -51,15 +51,32 @@ class TrayTests(unittest.TestCase):
         for size in (16, 32, 48):
             expected = application_icon().pixmap(size).toImage()
             self.assertEqual(self.window.windowIcon().pixmap(size).toImage(), expected)
-            self.assertEqual(self.window.tray.icon().pixmap(size).toImage(), expected)
+            self.assertEqual(self.window.tray.icon().pixmap(size).toImage(), tray_icon().pixmap(size).toImage())
         menu = self.window.tray.contextMenu()
         self.assertEqual([action.text() for action in menu.actions()], ["Открыть", "Начать запись", "Выход"])
         self.window.showMinimized()
         self.app.processEvents()
-        self.assertTrue(self.window.isHidden())
+        if sys.platform != "win32":
+            self.assertTrue(self.window.isMinimized())
+            self.assertFalse(self.window.isHidden())
+        else:
+            self.assertTrue(self.window.isHidden())
         menu.actions()[0].trigger()
         self.assertTrue(self.window.isVisible())
         self.assertFalse(self.window.isMinimized())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux keeps the minimized window in the dock")
+    def test_linux_can_restore_from_dock_and_keep_tray(self):
+        tray = self.window.tray
+        self.window.showMinimized()
+        self.app.processEvents()
+        self.assertFalse(self.window.isHidden())
+        self.window.showNormal()
+        self.app.processEvents()
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(self.window.isMinimized())
+        self.assertIs(self.window.tray, tray)
+        self.assertTrue(self.window.tray_record.isEnabled())
 
     def test_minimize_remains_visible_to_window_manager_without_tray(self):
         FakeTray.available = False

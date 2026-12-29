@@ -3,13 +3,15 @@
 import json
 import re
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from PySide6.QtCore import QByteArray, QObject, QUrl, Signal
+from PySide6.QtCore import QByteArray, QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
 from .glossary import parse_glossary
@@ -130,6 +132,10 @@ class TeamClient(QObject):
         self.access = self.identity.get("access_revision")
         self.replies = set()
         self.status = ""
+        self.browser_login = None
+        self.browser_timer = QTimer(self)
+        self.browser_timer.setSingleShot(True)
+        self.browser_timer.timeout.connect(self.poll_browser)
 
     @staticmethod
     def scope(identity):
@@ -178,6 +184,8 @@ class TeamClient(QObject):
                 value, parsed = {}, False
             if status in {200, 201, 204, 304} and parsed:
                 try:
+                    if not isinstance(value, dict):
+                        raise ValueError("Expected a JSON object")
                     callback(value, status, tag)
                 except (KeyError, TypeError, ValueError, sqlite3.Error):
                     (failed or self.problem)("Ответ сервера не соответствует формату Dictator.", status, {})
@@ -210,6 +218,8 @@ class TeamClient(QObject):
         self.changed.emit()
 
     def clear_team(self):
+        self.browser_timer.stop()
+        self.browser_login = None
         self.epoch += 1
         self.busy = False
         for reply in list(self.replies):
@@ -225,6 +235,7 @@ class TeamClient(QObject):
         base = server_address(base)
         self.busy = True
         self.error = ""
+        self.status = "Выполняется вход…"
         self.changed.emit()
         form = {"username": user, "password": password, "device": device}
 
@@ -233,30 +244,106 @@ class TeamClient(QObject):
                 self.busy = False
                 change_required(base, form)
                 return
-            token = value["token"]
-
-            def accepted(state, *_):
-                identity = {key: state[key] for key in ("team_id", "user_id", "username", "access_revision")}
-                identity["server"] = base
-                identity["expiry"] = value["expiry"]
-                changed = not self.identity or self.scope(self.identity) != self.scope(identity)
-                if self.identity and changed:
-                    self.clear_team()
-                self.base, self.token = base, token
-                self.cache.secret(self.scope(identity), token)
-                self.identity = identity
-                self.cache.put("identity", identity)
-                self.accept_state(state)
-                self.busy = False
-                self.changed.emit()
-                if changed or self.glossary_update_needed or (self.glossary_catalog is None and self.cache.get("glossary") is None):
-                    self.update()
-                elif state["directory"]["revision"] != self.directory["revision"]:
-                    self.refresh_directory()
-
-            self.request("GET", "state", accepted, base=base, token=token)
+            self.accept_login(base, value)
 
         self.request("POST", "sessions", logged, data=form, base=base)
+
+    def accept_login(self, base, value):
+        token = value["token"]
+
+        def accepted(state, *_):
+            identity = {key: state[key] for key in ("team_id", "user_id", "username", "access_revision")}
+            identity["server"] = base
+            identity["expiry"] = value["expiry"]
+            changed = not self.identity or self.scope(self.identity) != self.scope(identity)
+            if self.identity and changed:
+                self.clear_team()
+            self.base, self.token = base, token
+            self.cache.secret(self.scope(identity), token)
+            self.identity = identity
+            self.cache.put("identity", identity)
+            self.accept_state(state)
+            self.busy = False
+            self.changed.emit()
+            if changed or self.glossary_update_needed or (self.glossary_catalog is None and self.cache.get("glossary") is None):
+                self.update()
+            elif state["directory"]["revision"] != self.directory["revision"]:
+                self.refresh_directory()
+
+        self.request("GET", "state", accepted, base=base, token=token)
+
+    def start_browser(self, base, device):
+        if self.busy or self.token:
+            return
+        base = server_address(base)
+        self.busy, self.error = True, ""
+        self.status = "Подключаемся к серверу…"
+        self.browser_login = {"base": base}
+        self.changed.emit()
+
+        def opened(data, *_):
+            browser = UUID(str(data["browser"]))
+            if not (re.fullmatch(r"[0-9]{6}", data["code"]) and re.fullmatch(r"[a-zA-Z0-9_-]{43}", data["secret"])):
+                raise ValueError("Invalid browser session")
+            ttl = data["expires_in"]
+            if type(ttl) is not int or ttl <= 0:
+                raise ValueError("Invalid browser session lifetime")
+            ttl = min(300, ttl)
+            self.browser_login.update(code=data["code"], secret=data["secret"], deadline=time.monotonic() + ttl)
+            # Never open an arbitrary URL supplied in a server response.
+            if not QDesktopServices.openUrl(QUrl(f"{base}/auth/yandex/{browser}/")):
+                self.cancel_browser("Не удалось открыть браузер. Проверьте браузер по умолчанию.")
+                return
+            self.status = "Сверьте код в браузере и подтвердите вход."
+            self.browser_timer.start(2000)
+            self.changed.emit()
+
+        self.request("POST", "sessions/yandex", opened, base=base, data={"device": device},
+                     failed=self.browser_failure)
+
+    def browser_failure(self, message, status, value):
+        self.browser_timer.stop()
+        self.browser_login = None
+        self.busy = False
+        if status in {404, 405}:
+            message = "Этот сервер пока не поддерживает Яндекс ID. Используйте пароль."
+        self.error = self.status = message
+        self.changed.emit()
+
+    def cancel_browser(self, message="Вход отменён."):
+        login = self.browser_login
+        if not login:
+            return
+        self.browser_timer.stop()
+        self.epoch += 1
+        self.browser_login = None
+        self.busy = False
+        self.status = message
+        if login.get("secret"):
+            self.request("POST", "sessions/yandex/poll", lambda *_: None, base=login["base"],
+                         data={"secret": login["secret"], "cancel": True}, failed=lambda *_: None)
+        self.changed.emit()
+
+    def poll_browser(self):
+        login = self.browser_login
+        if not login:
+            return
+        if time.monotonic() >= login["deadline"]:
+            self.cancel_browser("Время ожидания истекло. Начните вход заново.")
+            return
+
+        def result(data, status, _):
+            if status == 200 and data.get("pending") is True:
+                self.browser_timer.start(2000)
+                return
+            if status != 201:
+                raise ValueError("Missing session")
+            self.browser_login = None
+            self.accept_login(login["base"], data)
+            self.changed.emit()
+
+        self.request("POST", "sessions/yandex/poll", result, base=login["base"],
+                     data={"secret": login["secret"]}, failed=self.browser_failure)
 
     def change_password(self, base, form, new_password, relogin):
         self.request("POST", "password/change", lambda *_: relogin(new_password),

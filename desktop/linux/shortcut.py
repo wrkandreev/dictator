@@ -2,6 +2,8 @@
 """Install a per-user launcher next to an unpacked Dictator installation."""
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -42,6 +44,14 @@ def main():
     target = home / "applications" / f"{APP_ID}.desktop"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(launcher(executable, icon), encoding="utf-8")
+    # Nautilus uses file metadata for the unpacked executable, separately from
+    # the desktop entry used by GNOME Shell and the application menu.
+    if gio := shutil.which("gio"):
+        try:
+            subprocess.run([gio, "set", str(executable), "metadata::custom-icon", icon.as_uri()],
+                           timeout=3, stderr=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     print(f"Dictator добавлен в меню приложений. Ярлык сохранён в {target}")
 
 

@@ -117,7 +117,11 @@ def main(executable: Path) -> None:
         history.delete(record.id)
         assert not transcript_path.exists() and not history.list()
 
-        if sys.platform in {"win32", "linux"}:
+        if sys.platform in {"win32", "linux", "darwin"}:
+            if sys.platform == "darwin":
+                devices = runtime.meeting_devices(task)
+                assert devices["outputs"] and devices["microphones"]
+                print("Core Audio source selection available")
             if sys.platform == "win32":
                 devices = runtime.meeting_devices(task)
                 print(f"WASAPI devices: {len(devices['microphones'])} microphones, {len(devices['outputs'])} outputs")

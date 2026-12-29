@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import wave
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -24,7 +25,7 @@ def diarize(model_path, audio, library, output):
     output.write_text(json.dumps([[s.t0_ms, s.t1_ms, s.speaker_id] for s in turns]), encoding="utf-8")
 
 
-def embed(model_path, audio, request, output):
+def embed(model_path, directory, request, output):
     import numpy as np
     import onnxruntime as ort
 
@@ -32,10 +33,13 @@ def embed(model_path, audio, request, output):
     opts.intra_op_num_threads = 2
     session = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
     result = {}
-    with wave.open(str(audio), "rb") as wav:
+    with ExitStack() as stack:
+        tracks = {path.stem: stack.enter_context(wave.open(str(path), "rb"))
+                  for path in directory.glob("*.wav")}
         for index, (speaker, intervals) in enumerate(request.items(), 1):
             chunks = []
-            for start, end in intervals:
+            for role, start, end in intervals:
+                wav = tracks[role]
                 start, end = max(0, start * 16), min(end * 16, wav.getnframes())
                 if end > start:
                     wav.setpos(start)

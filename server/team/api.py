@@ -111,6 +111,15 @@ class TeamView(APIView):
             raise PermissionDenied("Сначала смените временный пароль.", code="password_change")
 
 
+def issue_session(user, device, *, yandex=False):
+    entry, value = get_token_model().objects.create(user)
+    Device.objects.create(token=entry, name=device, yandex=yandex)
+    audit(user, "yandex_session_created" if yandex else "session_created", entry.token_key)
+    response = Response({"token": value, "expiry": entry.expiry}, status=201)
+    response["Cache-Control"] = "no-store"
+    return response
+
+
 class SessionView(APIView):
     authentication_classes = []
     permission_classes = []
@@ -131,10 +140,7 @@ class SessionView(APIView):
                 raise AuthenticationFailed("Учётные данные изменились. Войдите снова.")
             if user.must_change_password:
                 return Response({"password_change": True})
-            entry, value = get_token_model().objects.create(user)
-            Device.objects.create(token=entry, name=data["device"])
-            audit(user, "session_created", entry.token_key)
-            return Response({"token": value, "expiry": entry.expiry}, status=201)
+            return issue_session(user, data["device"])
 
     def get_authenticate_header(self, request):
         return "Token"
@@ -225,7 +231,7 @@ class GlossaryCatalogView(TeamView):
 
 
 class GlossaryVersionView(TeamView):
-    @extend_schema(responses={200: schema.Glossary, 304: None})
+    @extend_schema(operation_id="api_v1_glossary_version_retrieve", responses={200: schema.Glossary, 304: None})
     def get(self, request, glossary, revision):
         version = get_object_or_404(GlossaryRevision, glossary_id=glossary, revision=revision)
         return conditional(request, {"revision": version.revision, "snapshot": version.snapshot})
@@ -446,6 +452,9 @@ def visible_voice_contacts(user):
 
 
 class VoicePublishingView(TeamView):
+    @extend_schema(responses=inline_serializer("VoicePublishing", fields={
+        "enabled": serializers.BooleanField(), "contacts": serializers.ListField(child=serializers.DictField()),
+    }))
     @transaction.atomic
     def get(self, request):
         locked_state()

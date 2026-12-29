@@ -264,6 +264,34 @@ class TeamTests(TestCase):
         self.assertEqual(self.api.put(endpoint, payload, format="json").json()["code"], "voice_inactive")
         self.assertEqual(self.api.post(API + "voices/fetch", request, format="json").json()["samples"], [])
 
+    @override_settings(TEAM_VOICES_MODE="development")
+    def test_colleague_can_fetch_both_samples_for_one_contact(self):
+        self.connect()
+        company = Company.objects.create(name="Маяк")
+        company.members.add(self.boris)
+        contact = Contact.objects.create(company=company, name="Анна")
+        query = {"company_id": str(company.pk), "contact_ids": [str(contact.pk)], "model_version": EMBEDDING_VERSION}
+        expected = {}
+        for first, second in [(1., 0.), (.6, .8)]:
+            sample = str(uuid4())
+            expected[sample] = [first, second, *([0.] * 190)]
+            response = self.api.put(API + f"voices/samples/{sample}", {
+                "contact_id": str(contact.pk), "duration_ms": 10000, "model_version": EMBEDDING_VERSION,
+                "vector": expected[sample],
+            }, format="json")
+            self.assertEqual(response.status_code, 201, response.json())
+        self.alex.must_change_password = False
+        self.alex.save(update_fields=["must_change_password"])
+        self.api = APIClient()
+        self.connect("test_a")
+        self.assertEqual(self.api.post(API + "voices/fetch", query, format="json").status_code, 404)
+        company.members.add(self.alex)
+        allowed = self.api.post(API + "voices/access", query, format="json").json()["samples"]
+        self.assertEqual({row["id"] for row in allowed}, set(expected))
+        samples = self.api.post(API + "voices/fetch", query, format="json").json()["samples"]
+        self.assertEqual({row["id"]: row["vector"] for row in samples}, expected)
+        self.assertEqual({row["contact_id"] for row in samples}, {str(contact.pk)})
+
     @override_settings(TEAM_VOICES_MODE="approved")
     def test_voice_publishes_directly_once_for_an_authorized_contact(self):
         self.connect()
