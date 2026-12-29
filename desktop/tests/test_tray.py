@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from dictator_desktop.app import DictatorWindow
+from dictator_desktop.ui import application_icon
 
 
 class TrayWindow(DictatorWindow):
@@ -47,6 +48,10 @@ class TrayTests(unittest.TestCase):
         self.window.update_meeting_controls()
 
     def test_minimize_and_open_from_tray(self):
+        for size in (16, 32, 48):
+            expected = application_icon().pixmap(size).toImage()
+            self.assertEqual(self.window.windowIcon().pixmap(size).toImage(), expected)
+            self.assertEqual(self.window.tray.icon().pixmap(size).toImage(), expected)
         menu = self.window.tray.contextMenu()
         self.assertEqual([action.text() for action in menu.actions()], ["Открыть", "Начать запись", "Выход"])
         self.window.showMinimized()

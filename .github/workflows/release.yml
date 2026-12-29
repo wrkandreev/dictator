@@ -52,7 +52,7 @@ jobs:
             echo "${digest#sha256:}  $archive" | sha256sum --check
             case "$platform" in
               Windows-x64) cp "$archive" "packages/$name.zip" ;;
-              Linux-x64) unzip -j "$archive" "$name.tar.gz" -d packages ;;
+              Linux-x64) unzip -j "$archive" "$name.tar.gz" "$name.deb" -d packages ;;
               macOS-arm64) unzip -j "$archive" "$name.zip" -d packages ;;
             esac
           done
@@ -66,7 +66,14 @@ jobs:
             exit 0
           fi
           if [[ -z "$draft" ]]; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-from-tag \
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+            if [[ "$(jq -r '.object.type' <<< "$tag")" == tag ]]; then
+              tag_id=$(jq -r '.object.sha' <<< "$tag")
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_id" --jq .message > "$RUNNER_TEMP/notes.md"
+            else
+              git log -1 --format=%B > "$RUNNER_TEMP/notes.md"
+            fi
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file "$RUNNER_TEMP/notes.md" \
               --title "Dictator $GITHUB_REF_NAME"
           fi
           gh release upload "$GITHUB_REF_NAME" packages/* --clobber

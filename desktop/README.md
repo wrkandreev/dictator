@@ -4,13 +4,16 @@ Dictator расшифровывает видео с русской речью н
 
 ## Запуск
 
-Выберите артефакт из успешной [сборки GitHub Actions](https://github.com/wrkandreev/dictator/actions/workflows/desktop.yml).
+Скачайте подходящий файл из [последнего релиза](https://github.com/wrkandreev/dictator/releases/latest).
 
 | Система | Артефакт | Запуск |
 | --- | --- | --- |
-| Windows 10 1809 или новее, Windows 11 x64 | `Dictator-Windows-x64` | Распакуйте весь архив, затем запустите `Dictator.exe`. |
-| macOS 14 или новее, Apple Silicon | `Dictator-macOS-arm64` | Извлеките `Dictator.app` из ZIP внутри артефакта. Сборка GitHub Actions без нотариального заверения Apple. |
-| Linux x64, Ubuntu 22.04 или совместимая система | `Dictator-Linux-x64` | Распакуйте `tar.gz` внутри артефакта, затем запустите `Dictator/Dictator`. |
+| Windows 10 1809 или новее, Windows 11 x64 | `Dictator-Windows-x64.zip` | Распакуйте весь архив, затем запустите `Dictator.exe`. |
+| macOS 14 или новее, Apple Silicon | `Dictator-macOS-arm64.zip` | Извлеките `Dictator.app` из ZIP. Сведения о подписи приведены в описании релиза. |
+| Ubuntu 22.04 и совместимые системы x64 | `Dictator-Linux-x64.deb` | Установите пакет и откройте Dictator в меню приложений. |
+| Linux x64, переносимая версия | `Dictator-Linux-x64.tar.gz` | Распакуйте архив в постоянную папку, запустите `Dictator/Dictator`. |
+
+Чтобы добавить переносимую сборку в меню Linux, запустите `./install-shortcut` в распакованной папке Dictator. Нужен Python 3. Ярлык создаётся для текущего пользователя. Если перенесёте папку, повторите команду. Закрепить Dictator на панели можно из меню приложений.
 
 При первом запуске нужен интернет. Приложение само скачает FFmpeg, среду Python, библиотеки и модели. Затем распознавание работает локально.
 
@@ -55,7 +58,9 @@ Dictator расшифровывает видео с русской речью н
 python desktop/build.py
 ```
 
-Сборка появится в `desktop/dist`. GitHub Actions запускает каждую сборку на её платформе, проверяет автоматическую подготовку зависимостей и расшифровывает тестовое видео с русской речью.
+Сборка появится в `desktop/dist`. В Linux команда `python3 desktop/package_deb.py` дополнительно создаёт пакет для `dpkg`. GitHub Actions проверяет подготовку зависимостей и расшифровку тестового видео с русской речью.
+
+На Mac можно указать сертификат Developer ID Application из Связки ключей в переменной `DICTATOR_CODESIGN_IDENTITY` перед сборкой. По умолчанию PyInstaller применяет подпись ad-hoc. Сборщик проверяет целостность пакета через `codesign`. Для распространения с доверием Gatekeeper нужна отдельная [нотариализация Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
 Приложение загружает зависимости из [релизов uv](https://github.com/astral-sh/uv/releases), [PyPI](https://pypi.org/project/imageio-ffmpeg/), [GigaAM v3 ONNX](https://huggingface.co/istupakov/gigaam-v3-onnx) и [Silero VAD](https://huggingface.co/istupakov/silero-vad-onnx).
 

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from dictator_desktop import APP_ID, VERSION
 from dictator_desktop.glossary import (
     AGENT_PROMPT, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
     import_glossary,
@@ -26,7 +27,7 @@ from dictator_desktop.personal_glossary import PersonalGlossary
 from dictator_desktop.personal_ui import PersonalGlossaryControls
 from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
 from dictator_desktop.transcript_edit import correct_selection
-from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, apply_theme, icon
+from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, application_icon, apply_theme, icon
 from dictator_desktop.voice_ui import VoiceControls
 from dictator_desktop.voice_library import VoiceLibrary
 from dictator_desktop.voice_sync import VoiceSync
@@ -129,7 +130,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.transcribed: set[str] = set()
 
         self.setWindowTitle("Dictator")
-        self.setWindowIcon(icon("brand"))
+        self.setWindowIcon(application_icon())
         self.resize(1152, 754)
         self.setMinimumSize(840, 590)
         font = QFont("Segoe UI")
@@ -1619,8 +1620,17 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     app = QApplication(sys.argv)
     app.setApplicationName("Dictator")
+    app.setApplicationVersion(VERSION)
+    if sys.platform == "linux":
+        app.setDesktopFileName(APP_ID)
+    if sys.platform != "darwin":
+        app.setWindowIcon(application_icon())
     apply_theme(app)
     default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
     data_dir = Path(os.environ.get("DICTATOR_DATA_DIR") or default_dir)

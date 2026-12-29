@@ -236,6 +236,10 @@ STROKES = {
 }
 
 
+def application_icon() -> QIcon:
+    return QIcon(str(Path(__file__).with_name("icons") / "app.png"))
+
+
 def icon(name: str, color: str = ACCENT) -> QIcon:
     pixmap = QPixmap(72, 72)
     pixmap.fill(Qt.GlobalColor.transparent)

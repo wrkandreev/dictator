@@ -5,6 +5,7 @@ on:
     branches: [main, windows-video]
     paths:
       - 'desktop/**'
+      - 'assets/AppIcon.*'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
 
@@ -31,7 +32,7 @@ jobs:
           - name: Linux-x64
             runner: ubuntu-22.04
             executable: desktop/dist/Dictator/Dictator
-            artifact: desktop/dist/Dictator-Linux-x64.tar.gz
+            artifact: desktop/dist/Dictator-Linux-x64.*
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb xauth libegl1 libpulse0 libxkbcommon-x11-0 \
+          sudo apt-get install -y desktop-file-utils xvfb xauth libegl1 libpulse0 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0
       - name: Build Dictator
         run: python desktop/build.py
@@ -59,9 +60,15 @@ jobs:
       - name: Archive the macOS app bundle
         if: runner.os == 'macOS'
         run: ditto -c -k --sequesterRsrc --keepParent desktop/dist/Dictator.app "${{ matrix.artifact }}"
-      - name: Archive the Linux application with executable permissions
+      - name: Package Linux application and verify launchers
         if: runner.os == 'Linux'
-        run: tar -czf "${{ matrix.artifact }}" -C desktop/dist Dictator
+        run: |
+          python desktop/package_deb.py
+          dpkg-deb -x desktop/dist/Dictator-Linux-x64.deb "$RUNNER_TEMP/installed"
+          desktop-file-validate "$RUNNER_TEMP/installed/usr/share/applications/"*.desktop
+          XDG_DATA_HOME="$RUNNER_TEMP/user data" desktop/dist/Dictator/install-shortcut
+          desktop-file-validate "$RUNNER_TEMP/user data/applications/"*.desktop
+          tar -czf desktop/dist/Dictator-Linux-x64.tar.gz -C desktop/dist Dictator
       - uses: actions/upload-artifact@v4
         with:
           name: Dictator-${{ matrix.name }}
