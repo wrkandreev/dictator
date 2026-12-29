@@ -15,6 +15,13 @@ LINE = "#dce5e0"
 BACKGROUND = "#f5f7f6"
 SELECTION = "#cde2d6"
 
+# FFmpeg probes the contents. Keep files with uncommon or missing extensions selectable.
+MEDIA_FILTERS = (
+    "Все файлы (*);;"
+    "Аудио (*.mp3 *.m4a *.m4b *.aac *.wav *.flac *.ogg *.oga *.opus *.wma *.aif *.aiff *.amr *.caf *.mka *.webm);;"
+    "Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.wmv *.mpeg *.mpg *.ts *.m2ts *.3gp *.flv *.vob *.mts *.ogv)"
+)
+
 
 def apply_theme(app: QApplication) -> None:
     # Fusion otherwise inherits the system palette, even when the window uses light surfaces.

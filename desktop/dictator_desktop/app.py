@@ -25,9 +25,9 @@ from dictator_desktop.directory_ui import DirectoryControls
 from dictator_desktop.history import History, Recording, flac_duration, search_terms
 from dictator_desktop.personal_glossary import PersonalGlossary
 from dictator_desktop.personal_ui import PersonalGlossaryControls
-from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
+from dictator_desktop.runtime import Cancelled, MediaError, MeetingResult, Runtime, Task
 from dictator_desktop.transcript_edit import correct_selection
-from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, application_icon, apply_theme, icon
+from dictator_desktop.ui import ACCENT, INK, MEDIA_FILTERS, STYLE, DropArea, HistoryRow, application_icon, apply_theme, icon
 from dictator_desktop.voice_ui import VoiceControls
 from dictator_desktop.voice_library import VoiceLibrary
 from dictator_desktop.voice_sync import VoiceSync
@@ -249,21 +249,24 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         choices.setContentsMargins(0, 0, 0, 0)
         choices.setSpacing(18)
         self.drop = DropArea()
-        self.drop.file_dropped.connect(lambda path: self.start_video(Path(path)))
+        self.drop.file_dropped.connect(lambda path: self.start_media(Path(path)))
         choices.addWidget(self.drop, 1)
         idle_layout = column(self.drop, (12, 20, 12, 20), 0)
         idle_layout.addStretch()
         self.choose_button = button("", self.choose_file, "filePicker")
-        self.choose_button.setAccessibleName("Выбрать видео")
+        self.choose_button.setAccessibleName("Выбрать аудио или видео")
         self.choose_button.setFixedSize(112, 112)
         self.choose_button.setIcon(icon("upload", "#ffffff"))
         self.choose_button.setIconSize(QSize(38, 38))
         self.choose_button.setEnabled(False)
         idle_layout.addWidget(self.choose_button, 0, CENTER)
         idle_layout.addSpacing(19)
-        idle_layout.addWidget(label("Выбрать видео", "cardTitle"), 0, CENTER)
+        idle_layout.addWidget(label("Аудио или видео", "cardTitle"), 0, CENTER)
         idle_layout.addSpacing(6)
-        idle_layout.addWidget(label("Или перетащите файл сюда", "small", True), 0, CENTER)
+        hint = label("Выберите файл или перетащите его сюда", "small", True)
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        idle_layout.addWidget(hint)
         self.drop.clicked.connect(self.choose_file)
         self.drop.setCursor(Qt.CursorShape.PointingHandCursor)
         idle_layout.addStretch()
@@ -740,7 +743,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         empty_layout.addStretch()
         self.history_empty_title = label("Записей пока нет", "cardTitle")
         empty_layout.addWidget(self.history_empty_title, 0, CENTER)
-        self.history_empty_action = button("Добавить видео", lambda: self.navigate(self.upload_page), "primary")
+        self.history_empty_action = button("Добавить аудио или видео", lambda: self.navigate(self.upload_page), "primary")
         empty_layout.addWidget(self.history_empty_action, 0, CENTER)
         empty_layout.addStretch()
         self.history_states.addWidget(empty)
@@ -1318,22 +1321,19 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
     def choose_file(self) -> None:
         if not self.ready or self.task is not None:
             return
-        filename, _ = QFileDialog.getOpenFileName(
-            self, "Выберите видео", "",
-            "Видео (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.wmv *.mpeg *.mpg *.ts *.m2ts *.3gp *.flv);;Все файлы (*)",
-        )
+        filename, _ = QFileDialog.getOpenFileName(self, "Выберите аудио или видео", "", MEDIA_FILTERS)
         if filename:
-            self.start_video(Path(filename))
+            self.start_media(Path(filename))
 
-    def start_video(self, path: Path) -> bool:
+    def start_media(self, path: Path) -> bool:
         if not self.ready or self.task is not None:
             return False
         if not path.is_file():
-            QMessageBox.warning(self, "Выбор видео", "Выберите видеофайл.")
+            QMessageBox.warning(self, "Выбор файла", "Выберите аудио или видео.")
             return False
         if not self.navigate(self.upload_page):
             return False
-        self.start("video", lambda task, progress: self.runtime.transcribe(path, self.history, task, progress), path.name)
+        self.start("media", lambda task, progress: self.runtime.transcribe(path, self.history, task, progress), path.name)
         return True
 
     def prepare(self) -> None:
@@ -1342,7 +1342,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
 
     def start(self, operation, work, filename: str = "") -> None:
         task = self.task = Task()
-        if operation in MEETING_JOBS | {"video", "voices_preview"}:
+        if operation in MEETING_JOBS | {"media", "voices_preview"}:
             self.runtime.capture_glossary(task)
         self.operation = operation
         self.choose_button.setEnabled(False)
@@ -1361,14 +1361,14 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.voice_reprocess.setEnabled(False)
         heading, stage = {
             "prepare": ("Подготовка приложения", "Инициализация"),
-            "video": ("Расшифровка видео", "Открытие видео"),
+            "media": ("Расшифровка файла", "Открытие файла"),
             "meeting": ("Запись встречи", "Подключение устройств"),
             "meeting_recover": ("Восстановление встречи", "Сохранение аудиозаписи"),
             "meeting_retry": ("Расшифровка встречи", "Подготовка аудиозаписи"),
             "voices_preview": ("Обработка голосов", "Подготовка аудио"),
             "voices_matches": ("Знакомые голоса", "Поиск образцов"),
             "voices_sample": ("Сохранение образца", "Подготовка аудио"),
-            "voices_relink": ("Привязка видео", "Открытие файла"),
+            "voices_relink": ("Привязка исходного файла", "Открытие файла"),
             "team_voice_find": ("Командные голоса", "Сравнение голосов"),
         }[operation]
         self.job_title.setText(heading)
@@ -1402,7 +1402,8 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
                         self.runtime.setup_error.write_text(str(error), encoding="utf-8")
                     except OSError:
                         pass
-                self.events.put(("error", operation, str(error)))
+                event = "media_error" if operation == "media" and isinstance(error, MediaError) else "error"
+                self.events.put((event, operation, str(error)))
             else:
                 self.events.put(("done", operation, result))
 
@@ -1482,10 +1483,12 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
             notice = self.finish_voice_job(event, operation, result)
         elif operation in MEETING_JOBS:
             notice = self.finish_meeting(event, result)
+        elif event == "media_error":
+            notice = result
         elif event == "error":
             self.error = str(result)
             self.error_button.show()
-            notice = "Не удалось подготовить приложение" if operation == "prepare" else "Не удалось обработать видео"
+            notice = "Не удалось подготовить приложение" if operation == "prepare" else "Не удалось обработать файл"
         elif event == "cancelled":
             notice = "Операция отменена"
         elif operation == "prepare":
@@ -1497,7 +1500,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
             if self.pages.currentWidget() is self.upload_page:
                 self.open_record(result.id)
         else:
-            notice = "Речь в видео не обнаружена"
+            notice = "В файле не обнаружена речь"
         self.upload_notice.setText(notice)
         self.choose_button.setEnabled(self.ready)
         self.drop.setAcceptDrops(self.ready)
@@ -1529,7 +1532,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
                 self.refresh_voice_library()
             self.voice_sync.sync()
         elif operation == "voices_relink":
-            notice = "Исходное видео привязано."
+            notice = "Исходный файл привязан."
             if self.selected == result.id:
                 self.display_transcript(result)
         else:

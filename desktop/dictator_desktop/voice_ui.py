@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 from dictator_desktop.speakers import UNKNOWN, clean_intervals, clean_name, digest, export, label_for
 from dictator_desktop.team_ui import action, text_label
-from dictator_desktop.ui import ACCENT, INK
+from dictator_desktop.ui import ACCENT, INK, MEDIA_FILTERS
 
 
 class VoiceControls:
@@ -140,7 +140,7 @@ class VoiceControls:
         else:
             source = Path(document.get("video", ""))
         if not source.is_file():
-            self.detail_notice.setText("Аудио недоступно. Укажите исходное видео через меню обработки.")
+            self.detail_notice.setText("Аудио недоступно. Укажите исходный файл через меню обработки.")
             return
         if self.voice_player is None:
             self.voice_player = QMediaPlayer(self)
@@ -284,7 +284,7 @@ class VoiceControls:
         if document:
             choices.append("Повторить разделение")
         if not record.audio_name:
-            choices.append("Указать исходное видео")
+            choices.append("Указать исходный файл")
         if self.runtime.voice_options[2] and self.voice_document and self.history.profiles():
             choices.append("Предложить знакомые имена")
         if self.team.token and self.voice_document and self.team.state.get("voices_mode") in {"test", "approved"}:
@@ -299,13 +299,13 @@ class VoiceControls:
             self.request_voice_matches(record)
             return
         relocated = None
-        if not record.audio_name and (choice == "Указать исходное видео" or not document
+        if not record.audio_name and (choice == "Указать исходный файл" or not document
                                       or not Path(document.get("video", "")).is_file()):
-            name, _ = QFileDialog.getOpenFileName(self, "Укажите исходное видео")
+            name, _ = QFileDialog.getOpenFileName(self, "Укажите исходное аудио или видео", "", MEDIA_FILTERS)
             if not name:
                 return
             relocated = Path(name)
-        if choice == "Указать исходное видео" and document and relocated:
+        if choice == "Указать исходный файл" and document and relocated:
             self.start("voices_relink", lambda task, progress: self.runtime.relink_video(
                 record, self.history, document, relocated, task, progress,
             ))

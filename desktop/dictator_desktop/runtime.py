@@ -92,6 +92,10 @@ class ProcessError(RuntimeError):
     pass
 
 
+class MediaError(ValueError):
+    """A media error that can be shown directly in the import view."""
+
+
 @dataclass(frozen=True)
 class MeetingResult:
     record: Recording
@@ -428,10 +432,10 @@ class Runtime:
         if record.audio_name:
             return history.meeting_sources(record), {}
         if relocated is None and (not document or not document.get("video")):
-            raise ValueError("Укажите исходное видео.")
+            raise ValueError("Укажите исходный аудио- или видеофайл.")
         video = (relocated or Path(document["video"])).resolve()
         if not video.is_file():
-            raise ValueError("Исходное видео не найдено. Укажите его расположение.")
+            raise ValueError("Исходный файл не найден. Укажите его расположение.")
         checksum = digest(video, task.check)
         if document and checksum != document.get("video_checksum"):
             raise ValueError("Выбран другой файл. Его можно открыть как новую запись.")
@@ -561,8 +565,8 @@ class Runtime:
     def transcribe(self, source: Path, history: History, task: Task, progress: Progress) -> Recording | None:
         source = source.resolve(strict=True)
         if not source.is_file():
-            raise ValueError("Выберите видеофайл.")
-        progress("Извлечение аудио из видео", None)
+            raise ValueError("Выберите аудио или видео.")
+        progress("Подготовка звуковой дорожки", None)
         self.capture_glossary(task)
         enabled, mode, _ = self.voice_options
         if enabled:
@@ -627,8 +631,11 @@ class Runtime:
                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio),
             ], self.env)
         except ProcessError as error:
-            if "matches no streams" in str(error):
-                raise ValueError("В выбранном файле нет звуковой дорожки.") from error
+            message = str(error).lower()
+            if "matches no streams" in message or "does not contain any stream" in message:
+                raise MediaError("В выбранном файле нет звуковой дорожки.") from error
+            if "invalid data found" in message or "decoder not found" in message:
+                raise MediaError("Не удалось прочитать аудио. Проверьте формат и целостность файла.") from error
             raise
 
     def capture_glossary(self, task: Task) -> list:

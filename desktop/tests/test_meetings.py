@@ -364,10 +364,10 @@ class MeetingWindowTests(unittest.TestCase):
 
     def test_exit_when_worker_finishes_in_confirmation_dialog(self):
         w = self.window
-        w.operation = "video"
+        w.operation = "media"
 
         def finish_video(*args):
-            w.finish("done", "video")
+            w.finish("done", "media")
             return QMessageBox.StandardButton.Yes
 
         event = QCloseEvent()

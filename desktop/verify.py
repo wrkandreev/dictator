@@ -1,4 +1,4 @@
-"""Verify first launch and the installed video transcription pipeline."""
+"""Verify first launch and the installed audio and video transcription pipeline."""
 
 import json
 import os
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from dictator_desktop.glossary import GLOSSARY_FILENAME
 from dictator_desktop.history import History, flac_duration, search_terms
-from dictator_desktop.runtime import Runtime, Task
+from dictator_desktop.runtime import MediaError, Runtime, Task
 
 
 EXAMPLE = "https://huggingface.co/csukuangfj/tmp-files/resolve/main/GigaAM/example.wav"
@@ -90,6 +90,25 @@ def main(executable: Path) -> None:
         assert "DictatorTestTerm" in corrected_text, "The bundled worker did not apply the glossary"
         history.delete(corrected.id)
         glossary.unlink()
+        # A local recording without an extension must be recognized by its contents.
+        unlabelled = data_dir / "Аудиозапись"
+        unlabelled.write_bytes(sample.read_bytes())
+        imported = runtime.transcribe(unlabelled, history, Task(), progress)
+        assert imported is not None, "Audio-only import did not produce a transcript"
+        assert (history.transcripts / imported.transcript_name).stat().st_size > 3
+        history.delete(imported.id)
+        assert unlabelled.exists(), "Removing a transcript must preserve the original audio"
+        no_audio = data_dir / "Без звука.mp4"
+        task.run([
+            str(runtime.ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(video),
+            "-c:v", "copy", "-an", str(no_audio),
+        ], runtime.env)
+        try:
+            runtime.transcribe(no_audio, history, Task(), progress)
+        except MediaError as error:
+            assert "нет звуковой дорожки" in str(error)
+        else:
+            raise AssertionError("Video without audio should explain the missing audio stream")
         history.save_note(record.id, "Проверка истории")
         assert any(item.id == record.id and item.note == "Проверка истории" for item in History(data_dir).list())
 
