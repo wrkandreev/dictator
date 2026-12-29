@@ -49,7 +49,8 @@ class IconTests(unittest.TestCase):
 
     def test_launcher_escapes_paths(self):
         entry = launcher('/home/user/50% "новая версия"/Dictator', '/home/user/50% новая версия/app.png')
-        self.assertIn('Exec="/home/user/50%% ', entry)
+        self.assertIn('Exec=/usr/bin/env "/home/user/50%% ', entry)
+        self.assertIn('Exec="/opt/Dictator/Dictator"', launcher('/opt/Dictator/Dictator', APP_ID))
         self.assertIn('Icon=/home/user/50% новая версия/app.png', entry)
         self.assertIn('StartupWMClass=Dictator', entry)
         with self.assertRaises(ValueError):

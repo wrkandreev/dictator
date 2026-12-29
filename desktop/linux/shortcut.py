@@ -15,6 +15,8 @@ def launcher(executable, icon):
         raise ValueError("Путь к приложению содержит перенос строки или табуляцию.")
     for char in ('\\', '"', '$', '`'):
         path = path.replace(char, '\\' + char)
+    # GIO checks the executable path before expanding %% to a literal percent.
+    prefix = "/usr/bin/env " if "%" in path else ""
     path = path.replace("\\", "\\\\").replace("%", "%%")
     icon = str(icon).replace("\\", "\\\\")
     return f"""[Desktop Entry]
@@ -22,7 +24,7 @@ Type=Application
 Name=Dictator
 Comment=Transcribe videos and meetings
 Comment[ru]=Расшифровка видео и встреч
-Exec="{path}"
+Exec={prefix}"{path}"
 Icon={icon}
 StartupWMClass=Dictator
 Terminal=false
