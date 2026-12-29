@@ -166,7 +166,7 @@ class VoiceLibrary:
         self.voice_contact.hide()
         entry = self.library_sync.get(sample)
         state = self.sample_status(entry)
-        can_sync = self.team.token and self.team.state.get("voices_mode") == "approved"
+        can_sync = self.voice_sync.enabled
         self.voice_send.setVisible(bool(sample and can_sync and state in {"local", "error"}))
         self.voice_send.setEnabled(idle)
         message = STATES[state][1]

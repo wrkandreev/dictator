@@ -14,6 +14,7 @@ from rest_framework.exceptions import APIException, ValidationError
 
 from .models import (
     Audit,
+    Authorization,
     Company,
     Contact,
     DirectoryChange,
@@ -214,6 +215,24 @@ def change_access(company, users=()):
     User.objects.filter(affected).update(access_revision=F("access_revision") + 1)
 
 
+def voice_api_mode():
+    # Desktop v1 uses "approved" for direct uploads and reads eligibility per contact.
+    return "approved" if settings.TEAM_VOICES_MODE == "development" else settings.TEAM_VOICES_MODE
+
+
+def current_authorizations():
+    return Authorization.objects.filter(active=True, until__gt=timezone.now())
+
+
+def proposal_authorization(contact, values):
+    if settings.TEAM_VOICES_MODE == "development":
+        return None
+    evidence = current_authorizations().filter(contact=contact, pk=values.get("authorization_id")).first()
+    if evidence is None:
+        raise ValidationError({"authorization_id": "Подтверждение отсутствует или истекло."})
+    return evidence
+
+
 def usable_samples():
     samples = VoiceSample.objects.filter(
         active=True, vector__isnull=False, contact__active=True, contact__company__active=True,
@@ -221,9 +240,12 @@ def usable_samples():
     )
     if settings.TEAM_VOICES_MODE == "test":
         return samples.filter(synthetic=True)
-    if settings.TEAM_VOICES_MODE == "approved":
-        return samples.filter(synthetic=False, authorization__active=True, authorization__until__gt=timezone.now(),
-                              authorization__contact_id=F("contact_id"))
+    if voice_api_mode() == "approved":
+        allowed = Q(authorization__active=True, authorization__until__gt=timezone.now(),
+                    authorization__contact_id=F("contact_id"))
+        if settings.TEAM_VOICES_MODE == "development":
+            allowed |= Q(authorization__isnull=True)
+        return samples.filter(allowed, synthetic=False)
     return samples.none()
 
 

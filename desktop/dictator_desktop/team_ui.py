@@ -9,7 +9,6 @@ from uuid import uuid4
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -221,17 +220,28 @@ class TeamControls:
             layout = QVBoxLayout(body)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(2)
+            sections = {"Персоны": [], "Словарь": []}
             for entry, (key, _, name) in zip(dictionaries, signature, strict=True):
-                row = QHBoxLayout()
-                switch = QCheckBox(name)
-                switch.setChecked(self.settings.value(key, entry["id"] == "tenzum", type=bool))
-                switch.toggled.connect(lambda checked, setting=key: self.team_dictionary_toggled(setting, checked))
-                row.addWidget(switch, 1)
-                row.addWidget(text_label(f'{len(entry["snapshot"]["terms"])} терминов', "small", True))
-                layout.addLayout(row)
+                section = "Персоны" if name.casefold().split(maxsplit=1)[:1] == ["персоны"] else "Словарь"
+                sections[section].append((entry, key, name))
+            for title, items in sections.items():
+                if not items:
+                    continue
+                if layout.count():
+                    layout.addSpacing(8)
+                layout.addWidget(text_label(title, "sectionTitle"))
+                for entry, key, name in items:
+                    row = QHBoxLayout()
+                    switch = QCheckBox(name)
+                    switch.setChecked(self.settings.value(key, entry["id"] == "tenzum", type=bool))
+                    switch.toggled.connect(lambda checked, setting=key: self.team_dictionary_toggled(setting, checked))
+                    row.addWidget(switch, 1)
+                    count_label = "Записей" if title == "Персоны" else "Терминов"
+                    row.addWidget(text_label(f'{count_label} — {len(entry["snapshot"]["terms"])}', "small", True))
+                    layout.addLayout(row)
             layout.addStretch()
             self.team_glossary_rows.setWidget(body)
-            self.team_glossary_rows.setFixedHeight(min(120, max(32, len(dictionaries) * 29)))
+            self.team_glossary_rows.setFixedHeight(min(180, max(32, body.sizeHint().height())))
         self.team_glossary_rows.setVisible(bool(dictionaries))
         self.team_glossary_status.setVisible(not dictionaries)
         self.team_glossary_status.setText("Других командных словарей пока нет." if self.team.identity
@@ -253,20 +263,21 @@ class TeamControls:
         self.team.status = message
         self.team.changed.emit()
 
-    def propose_term(self):
+    def propose_term(self, *, entry=None):
         if not self.team.token:
             self.navigate(self.team_page)
             return
-        selected = self.transcript.textCursor().selectedText().strip().replace("\u2029", " ")
+        selected = self.transcript.textCursor().selectedText().strip().replace("\u2029", " ")[:160]
         dialog, form, save, status = save_dialog(self, "Термин для словаря Тензум", "Отправить термин")
-        term = QLineEdit()
+        term = QLineEdit(entry["term"] if entry else "")
         term.setMaxLength(160)
-        variants = QLineEdit(selected[:160])
+        variants = QLineEdit(", ".join(entry.get("variants", [])) if entry else selected)
         explanation = QLineEdit()
         explanation.setMaxLength(1000)
         source = QLineEdit()
         source.setMaxLength(500)
         exact = QCheckBox("Заменять только точные совпадения")
+        exact.setChecked(bool(entry))
         form.addRow("Правильное написание", term)
         form.addRow("Варианты через запятую", variants)
         form.addRow("Пояснение", explanation)
@@ -307,7 +318,7 @@ class TeamControls:
                               token=self.team.token, headers={"Idempotency-Key": str(identifier)}, failed=failed)
 
         save.clicked.connect(submit)
-        dialog.exec()
+        return dialog.exec()
 
     def team_voice_find(self, record):
         team = self.team

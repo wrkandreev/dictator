@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -312,7 +313,10 @@ class History:
             return db.execute("SELECT 1 FROM voice_samples WHERE recording_id = ?", (identifier,)).fetchone() is not None
 
     def save_sample(self, record: Recording, revision: str, speaker: str, profile: str | None,
-                    name: str, vector: list, intervals: list, *, sync_scope: str | None = None) -> str:
+                    name: str, vector: list, intervals: list, *, sync_scope: str | None = None,
+                    contact: str | None = None) -> str:
+        if contact and not sync_scope:
+            raise ValueError("Для привязки голоса войдите в команду.")
         sample = uuid4().hex
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -334,7 +338,8 @@ class History:
             ))
             self._drop_empty_profiles(db)
             if sync_scope is not None:
-                db.execute("INSERT INTO voice_sync (sample, scope) VALUES (?, ?)", (sample, sync_scope))
+                db.execute("INSERT INTO voice_sync (sample, scope, contact) VALUES (?, ?, ?)",
+                           (sample, sync_scope, contact))
         return sample
 
     def voice_sync_states(self) -> dict:
@@ -342,11 +347,17 @@ class History:
             rows = db.execute("SELECT sample, scope, contact, status FROM voice_sync").fetchall()
         return {sample: dict(scope=scope, contact=contact, status=status) for sample, scope, contact, status in rows}
 
-    def queue_voice_sync(self, sample: str, scope: str) -> None:
+    def queue_voice_sync(self, sample: str, scope: str, contact: str | None = None) -> bool:
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("""
-                INSERT OR IGNORE INTO voice_sync (sample, scope) SELECT id, ? FROM voice_samples WHERE id = ?
-            """, (scope, sample))
+            # A background sync may have matched this sample while the contact dialog was open.
+            return db.execute("""
+                INSERT INTO voice_sync (sample, scope, contact)
+                SELECT id, ?, ? FROM voice_samples WHERE id = ? AND (? IS NULL OR version = ?)
+                ON CONFLICT(sample) DO UPDATE SET scope = excluded.scope, contact = excluded.contact, status = 'queued'
+                WHERE excluded.contact IS NOT NULL AND voice_sync.contact IS NULL
+                  AND voice_sync.scope IN ('', excluded.scope)
+                  AND voice_sync.status IN ('waiting_contact', 'ambiguous', 'queued', 'error')
+            """, (scope, contact, sample, contact, EMBEDDING_VERSION)).rowcount == 1
 
     def set_voice_sync(self, sample: str, scope: str, contact: str | None, status: str) -> None:
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -395,6 +406,26 @@ class History:
             temporary = Path(directory) / "transcript.txt"
             shutil.copyfile(draft, temporary)
             temporary.replace(self.transcripts / record.transcript_name)
+
+    def correct_plain_transcript(self, record: Recording, expected: str, line: int,
+                                 start: int, end: int, corrected: str) -> None:
+        path = self.transcripts / record.transcript_name
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_record(db, record)
+            raw = path.read_bytes()
+            text = raw.decode("utf-8-sig")
+            if text.replace("\r\n", "\n").replace("\r", "\n") != expected:
+                raise ValueError("TXT изменён вне приложения. Откройте запись снова.")
+            lines = text.splitlines(keepends=True)
+            lines[line] = lines[line][:start] + corrected + lines[line][end:]
+            encoding = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+            with tempfile.TemporaryDirectory(dir=self.transcripts) as directory:
+                temporary = Path(directory) / "transcript.txt"
+                temporary.write_bytes("".join(lines).encode(encoding))
+                if path.read_bytes() != raw:
+                    raise ValueError("TXT изменился во время сохранения.")
+                temporary.replace(path)
 
     def save_note(self, identifier: str, note: str) -> None:
         with closing(sqlite3.connect(self.database)) as db, db:

@@ -9,7 +9,6 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.http import Http404
 from django.shortcuts import get_object_or_404
-from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from knox.models import get_token_model
 from rest_framework import serializers
@@ -23,7 +22,6 @@ from rest_framework.views import APIView, exception_handler
 
 from . import schema
 from .models import (
-    Authorization,
     Company,
     Contact,
     Device,
@@ -41,6 +39,7 @@ from .operations import (
     clean_glossary,
     company_data,
     contact_data,
+    current_authorizations,
     default_glossary,
     directory_event,
     directory_view,
@@ -48,8 +47,10 @@ from .operations import (
     glossary_diff,
     locked_state,
     profile_data,
+    proposal_authorization,
     usable_samples,
     visible_companies,
+    voice_api_mode,
 )
 from .security import reserve_attempt
 from .serializers import (
@@ -198,7 +199,7 @@ class StateView(TeamView):
                          "removed": len(diff.get("removed", []))},
             "directory": {"revision": directory["to_revision"],
                           "changed_contacts": len(directory["upserts"]["contacts"]) + len(directory["deleted_ids"]["contacts"])},
-            "voices_mode": settings.TEAM_VOICES_MODE,
+            "voices_mode": voice_api_mode(),
         })
 
 
@@ -316,13 +317,11 @@ def proposal_payload(kind, data, user):
         values = validate_body(DirectorySerializer, data)
         company = get_object_or_404(visible_companies(user), pk=values["company_id"]) if "company_id" in values else None
         return plain_json(values), company
-    if settings.TEAM_VOICES_MODE != "approved":
+    if voice_api_mode() != "approved":
         raise PermissionDenied("Голосовые заявки сейчас сохраняются только локально.")
     values = validate_body(VoiceSerializer, data)
     contact = get_object_or_404(Contact, pk=values["contact_id"], active=True, company__in=visible_companies(user))
-    if not Authorization.objects.filter(contact=contact, active=True, until__gt=timezone.now(),
-                                         pk=values["authorization_id"]).exists():
-        raise ValidationError({"authorization_id": "Подтверждение отсутствует или истекло."})
+    proposal_authorization(contact, values)
     return plain_json(values), contact.company
 
 
@@ -446,19 +445,19 @@ def visible_voice_contacts(user):
     return Contact.objects.filter(company__in=visible_companies(user), active=True)
 
 
-def current_authorizations():
-    return Authorization.objects.filter(active=True, until__gt=timezone.now())
-
-
 class VoicePublishingView(TeamView):
     @transaction.atomic
     def get(self, request):
         locked_state()
-        approved = settings.TEAM_VOICES_MODE == "approved"
-        contacts = visible_voice_contacts(request.user).select_related("company") if approved else []
-        eligible = set(current_authorizations().filter(contact__in=contacts).values_list("contact_id", flat=True))
-        return Response({"enabled": approved, "contacts": [
-            contact_data(contact) | {"company": contact.company.name, "eligible": contact.pk in eligible}
+        if voice_api_mode() != "approved":
+            return Response({"enabled": False, "contacts": []})
+        contacts = visible_voice_contacts(request.user).select_related("company")
+        development = settings.TEAM_VOICES_MODE == "development"
+        eligible = set() if development else set(
+            current_authorizations().filter(contact__in=contacts).values_list("contact_id", flat=True)
+        )
+        return Response({"enabled": True, "contacts": [
+            contact_data(contact) | {"company": contact.company.name, "eligible": development or contact.pk in eligible}
             for contact in contacts
         ]})
 
@@ -468,7 +467,7 @@ class VoiceSampleView(TeamView):
     @transaction.atomic
     def put(self, request, pk):
         state = locked_state()
-        if settings.TEAM_VOICES_MODE != "approved":
+        if voice_api_mode() != "approved":
             raise PermissionDenied("Публикация голосов выключена.")
         values = validate_body(VoiceUploadSerializer, request.data)
         contact = get_object_or_404(visible_voice_contacts(request.user).select_related("company"),
@@ -482,9 +481,11 @@ class VoiceSampleView(TeamView):
             if any(getattr(prior, key) != value for key, value in values.items()):
                 raise DuplicateKey()
             return Response(profile_data(prior))
-        evidence = current_authorizations().filter(contact=contact).order_by("-until", "pk").first()
-        if evidence is None:
-            raise PermissionDenied("Для контакта нужно действующее подтверждение.", code="voice_authorization")
+        evidence = None
+        if settings.TEAM_VOICES_MODE != "development":
+            evidence = current_authorizations().filter(contact=contact).order_by("-until", "pk").first()
+            if evidence is None:
+                raise PermissionDenied("Для контакта нужно действующее подтверждение.", code="voice_authorization")
         sample = VoiceSample.objects.create(pk=pk, contact=contact, authorization=evidence, author=request.user, **values)
         directory_event(state, contact.company, "profiles", sample.pk)
         audit(request.user, "voice_published", sample.pk)

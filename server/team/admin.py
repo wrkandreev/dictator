@@ -41,9 +41,11 @@ from .operations import (
     locked_state,
     merge_glossary,
     preview_import,
+    proposal_authorization,
     publish_glossary,
     resolve_aliases,
     revoke_samples,
+    voice_api_mode,
 )
 from .security import reserve_attempt
 from .serializers import (
@@ -352,6 +354,9 @@ class AuthorizationAdmin(admin.ModelAdmin):
     list_display = ("id", "contact", "until", "active")
     autocomplete_fields = ("contact",)
 
+    def has_module_permission(self, request):
+        return settings.TEAM_VOICES_MODE != "development" and super().has_module_permission(request)
+
     def get_readonly_fields(self, request, obj=None):
         return ("contact",) if obj else ()
 
@@ -424,10 +429,9 @@ def visible_author_company(proposal, company):
 def publish_voice(state, proposal):
     values = validate_body(VoiceSerializer, proposal.payload)
     contact = get_object_or_404(Contact, pk=values["contact_id"], active=True, company__active=True)
-    evidence = Authorization.objects.filter(contact=contact, active=True, until__gt=timezone.now(),
-                                             pk=values["authorization_id"]).first()
-    if settings.TEAM_VOICES_MODE != "approved" or evidence is None or not visible_author_company(proposal, contact.company):
-        raise ValidationError("Проверьте доступ, режим публикации и подтверждение для контакта.")
+    if voice_api_mode() != "approved" or not visible_author_company(proposal, contact.company):
+        raise ValidationError("Проверьте доступ к компании и режим публикации голосов.")
+    evidence = proposal_authorization(contact, values)
     sample = VoiceSample.objects.create(contact=contact, authorization=evidence, model_version=values["model_version"],
                                        duration_ms=values["duration_ms"], vector=values["vector"])
     directory_event(state, contact.company, "profiles", sample.pk)

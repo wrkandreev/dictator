@@ -7,22 +7,25 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QLockFile, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from dictator_desktop.glossary import (
     AGENT_PROMPT, GLOSSARY_FILENAME, GlossaryFormatError, glossary_summary,
-    import_glossary, read_glossary,
+    import_glossary,
 )
 from dictator_desktop.directory_ui import DirectoryControls
 from dictator_desktop.history import History, Recording, flac_duration, search_terms
+from dictator_desktop.personal_glossary import PersonalGlossary
+from dictator_desktop.personal_ui import PersonalGlossaryControls
 from dictator_desktop.runtime import Cancelled, MeetingResult, Runtime, Task
+from dictator_desktop.transcript_edit import correct_selection
 from dictator_desktop.ui import ACCENT, INK, STYLE, DropArea, HistoryRow, apply_theme, icon
 from dictator_desktop.voice_ui import VoiceControls
 from dictator_desktop.voice_library import VoiceLibrary
@@ -87,16 +90,19 @@ def transcript_html(text: str) -> str:
             )
         else:
             paragraph = escape(line)
-        parts.append(f'<p style="margin-top: 0; margin-bottom: 16px; line-height: 145%">{paragraph}</p>')
+        parts.append(
+            f'<p style="margin-top: 0; margin-bottom: 16px; line-height: 145%; white-space: pre-wrap">{paragraph}</p>'
+        )
     return f'<body style="color: {INK}; font-family: Segoe UI; font-size: 15px">{"".join(parts)}</body>'
 
 
-class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, DirectoryControls):
+class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, DirectoryControls, PersonalGlossaryControls):
     def __init__(self, data_dir: Path):
         super().__init__()
         self.history = History(data_dir)
         self.runtime = Runtime(data_dir)
         self.glossary_path = data_dir / GLOSSARY_FILENAME
+        self.personal_glossary = PersonalGlossary(data_dir)
         self.team = TeamClient(data_dir, self)
         self.voice_sync = VoiceSync(self.team, self.history, self)
         self.events = queue.Queue()
@@ -104,6 +110,8 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.operation = ""
         self.ready = False
         self.closing = False
+        self.exit_after_meeting = False
+        self.tray = None
         self.error = ""
         self.records: dict[str, Recording] = {}
         self.selected: str | None = None
@@ -129,6 +137,8 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.setFont(font)
         self.setStyleSheet(STYLE)
         self.build()
+        if self.settings_page is not None and QSystemTrayIcon.isSystemTrayAvailable():
+            self.build_tray()
         self.update_voice_options()
         self.team.changed.connect(self.refresh_team)
         self.team.changed.connect(self.refresh_visible_voices)
@@ -446,17 +456,44 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
 
     def build_glossary(self) -> QWidget:
         page = QWidget()
-        layout = column(page, (38, 34, 38, 24), 19)
+        outer = column(page, (0, 0, 0, 0), 0)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        layout = column(body, (38, 34, 38, 24), 19)
         layout.addWidget(label("Словарь", "pageTitle"))
 
         card = QFrame()
         card.setObjectName("surface")
         dictionaries = column(card, (22, 14, 22, 14), 11)
+        personal_row = QHBoxLayout()
+        summary = QVBoxLayout()
+        summary.setSpacing(4)
+        summary.addWidget(label("Личный словарь", "sectionTitle"))
+        self.personal_glossary_status = label(style="small", muted=True)
+        self.personal_glossary_status.setWordWrap(True)
+        summary.addWidget(self.personal_glossary_status)
+        personal_row.addLayout(summary, 1)
+        self.personal_glossary_enabled = QCheckBox("Использовать")
+        self.personal_glossary_enabled.setAccessibleName("Использовать личный словарь")
+        personal_row.addWidget(self.personal_glossary_enabled)
+        self.personal_glossary_open = button("Исправления и экспорт", self.open_personal_glossary)
+        personal_row.addWidget(self.personal_glossary_open)
+        dictionaries.addLayout(personal_row)
+        self.refresh_personal_glossary()
+        divider = QFrame()
+        divider.setObjectName("dictionaryDivider")
+        divider.setFixedHeight(1)
+        dictionaries.addWidget(divider)
         default_row = QHBoxLayout()
         default_info = QWidget()
         default_summary = column(default_info, (0, 0, 0, 0), 4)
         default_summary.addWidget(label("IT-термины", "sectionTitle"))
         self.default_glossary_status = label(style="small", muted=True)
+        self.default_glossary_status.setWordWrap(True)
         default_summary.addWidget(self.default_glossary_status)
         default_row.addWidget(default_info, 1)
         self.default_glossary_enabled = QCheckBox("Использовать")
@@ -510,6 +547,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         layout.addWidget(card)
 
         for checkbox, key in (
+            (self.personal_glossary_enabled, "glossary/personalEnabled"),
             (self.default_glossary_enabled, "glossary/defaultEnabled"),
             (self.custom_glossary_enabled, "glossary/customEnabled"),
         ):
@@ -572,6 +610,7 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.refresh_team_glossaries()
 
     def update_glossary_options(self) -> None:
+        self.runtime.personal_glossary_enabled = self.personal_glossary_enabled.isChecked()
         disabled = frozenset(self.settings.value("glossary/disabledITTerms", [], type=list))
         built_in = self.runtime.it_glossary_terms()
         self.runtime.glossary_options = (
@@ -774,13 +813,29 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         def transcript_menu(point):
             menu = self.transcript.createStandardContextMenu()
             menu.addSeparator()
+            edit = menu.addAction("Исправить и запомнить…")
+            edit.setEnabled(self.correct_text_button.isEnabled())
             item = menu.addAction("Предложить термин")
-            if menu.exec(self.transcript.mapToGlobal(point)) == item:
+            selected = menu.exec(self.transcript.viewport().mapToGlobal(point))
+            if selected == edit:
+                correct_selection(self)
+            elif selected == item:
                 self.propose_term()
+            menu.deleteLater()
 
         self.transcript.customContextMenuRequested.connect(transcript_menu)
+        actions = QHBoxLayout()
+        self.correct_text_button = button("Исправить…", lambda: correct_selection(self), "back")
+        self.correct_text_button.setToolTip("Исправить выделенный текст и запомнить замену в личном словаре")
+        self.correct_text_button.setEnabled(False)
+        self.transcript.copyAvailable.connect(
+            lambda selected: self.correct_text_button.setEnabled(selected and bool(self.transcript_text))
+        )
+        actions.addWidget(self.correct_text_button)
         self.team_term_action = button("Предложить термин", self.propose_term, "back")
-        reader_layout.addWidget(self.team_term_action, 0, LEFT)
+        actions.addWidget(self.team_term_action)
+        actions.addStretch()
+        reader_layout.addLayout(actions)
         self.transcript.setAccessibleName("Текст стенограммы")
         self.transcript.document().setDocumentMargin(0)
         reader_layout.addWidget(self.transcript, 1)
@@ -1058,6 +1113,62 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         except OSError as error:
             QMessageBox.warning(self, "Папка стенограмм", str(error))
 
+    def build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        menu = QMenu(self)
+        menu.addAction("Открыть", self.open_from_tray)
+        self.tray_record = menu.addAction("Начать запись", self.toggle_tray_recording)
+        menu.addAction("Выход", self.exit_from_tray)
+        menu.aboutToShow.connect(self.update_meeting_controls)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self.tray_activated)
+        self.update_meeting_controls()
+        self.tray.show()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
+                and sys.platform in {"win32", "linux"}):
+            QTimer.singleShot(0, self.minimize_to_tray)
+
+    def minimize_to_tray(self) -> None:
+        if self.isMinimized() and QSystemTrayIcon.isSystemTrayAvailable():
+            if self.tray is None:
+                self.build_tray()
+            self.hide()
+
+    def open_from_tray(self) -> None:
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.open_from_tray()
+
+    def toggle_tray_recording(self) -> None:
+        if self.meeting_stop is not None:
+            self.stop_meeting()
+        elif self.meeting_record.isEnabled():
+            self.start_meeting()
+
+    def exit_from_tray(self) -> None:
+        if self.task is not None:
+            self.open_from_tray()
+            if self.operation == "meeting":
+                if self.exit_after_meeting or QMessageBox.question(
+                    self, "Выход", "Сохранить текущую запись и закрыть Dictator после обработки?",
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+                # A worker can finish while the confirmation runs its event loop.
+                if self.task is not None and self.operation == "meeting":
+                    self.exit_after_meeting = True
+                    self.stop_meeting()
+                    return
+        if self.close():
+            QApplication.quit()
+
     def update_meeting_controls(self) -> None:
         if self.settings_page is None:
             return
@@ -1072,7 +1183,13 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         self.record_heading.setText("Восстановление" if pending else "Записать встречу")
         self.meeting_record.setVisible(not pending)
         configured = self.mic_choice.currentData() is not None and self.output_choice.currentData() is not None
-        self.meeting_record.setEnabled(idle and available and configured and not pending)
+        can_record = idle and available and configured and not pending
+        self.meeting_record.setEnabled(can_record)
+        if self.tray is not None:
+            recording = self.meeting_stop is not None
+            self.tray_record.setText("Остановить запись" if recording else "Начать запись")
+            self.tray_record.setEnabled(recording or can_record)
+            self.tray.setToolTip("Dictator — запись" if recording else "Dictator")
         if pending:
             hint = "Найдена незавершённая запись"
         elif not available:
@@ -1340,7 +1457,8 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
                 continue
             if self.closing:
                 self.task = None
-                self.close()
+                if self.close():
+                    QApplication.quit()
                 return
             self.finish(event, *data)
 
@@ -1387,6 +1505,11 @@ class DictatorWindow(QMainWindow, VoiceControls, TeamControls, VoiceLibrary, Dir
         if self.settings_page is not None and operation == "prepare" and self.ready:
             self.refresh_devices()
         record = result.record if isinstance(result, MeetingResult) else result
+        if operation == "meeting" and self.exit_after_meeting:
+            self.exit_after_meeting = False
+            if event == "done":
+                self.exit_from_tray()
+                return
         if (isinstance(record, Recording) and self.selected == record.id
                 and self.pages.currentWidget() is self.detail_page and self.runtime.voice_options[2]):
             self.request_voice_matches(record)

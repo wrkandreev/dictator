@@ -5,16 +5,44 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QFileDialog, QMessageBox, QPushButton
 
 from dictator_desktop.app import DictatorWindow
 from dictator_desktop.glossary import (
     AGENT_PROMPT, DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, GlossaryMatcher, combine_glossaries, parse_glossary,
 )
+from dictator_desktop.personal_glossary import PersonalGlossary
 from dictator_desktop.runtime import Runtime, Task
 
 
 class GlossaryMatcherTests(unittest.TestCase):
+    def test_personal_corrections_retarget_spoken_forms_and_survive_export(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            personal = PersonalGlossary(root)
+            runtime = Runtime(root)
+            runtime.team_glossary = (7, [{"term": "Тензум", "variants": ["тен зум"]}])
+            before = runtime.capture_glossary(Task())
+            personal.remember("Тензум", "АО «Тензум»")
+            personal.remember("Тен зумм", "АО «Тензум»")
+            personal.remember("АО «Тензум»", "Тензум ИТ")
+            personal.remember("тен-зумм", "Тензум ИТ")
+            after = runtime.glossary_terms()
+            self.assertEqual(GlossaryMatcher(before).apply("тен зум"), "Тензум")
+            self.assertEqual(GlossaryMatcher(after).apply("тен зум, ТЕНЗУМ и АО «Тензум»."),
+                             "Тензум ИТ, Тензум ИТ и Тензум ИТ.")
+            path = root / "export.json"
+            personal.export(path)
+            _, terms = parse_glossary(path.read_bytes())
+            self.assertEqual(len(terms), 1)
+            self.assertEqual(GlossaryMatcher(terms).apply("тен зумм"), "Тензум ИТ")
+            self.assertNotIn("тен зум", terms[0]["variants"])
+            personal.remember("тен зумм", "Другой термин")
+            self.assertEqual(GlossaryMatcher(runtime.glossary_terms()).apply("тен зумм, тен зум"),
+                             "Другой термин, Тензум ИТ")
+            runtime.personal_glossary_enabled = False
+            self.assertEqual(GlossaryMatcher(runtime.glossary_terms()).apply("тен зум"), "Тензум")
+
     def test_default_glossary_and_corporate_precedence(self):
         _, built_in = parse_glossary(DEFAULT_IT_GLOSSARY.read_bytes())
         self.assertTrue({"SSH", "Claude Code", "Codex"} <= {entry["term"] for entry in built_in})
@@ -96,6 +124,40 @@ class GlossaryWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_personal_glossary_shares_only_the_selected_rule_with_the_team(self):
+        with TemporaryDirectory() as directory, patch.object(QTimer, "singleShot"):
+            root = Path(directory)
+            w = DictatorWindow(root)
+            self.addCleanup(w.deleteLater)
+            w.personal_glossary.remember("мой тест", "МойТест")
+            w.personal_glossary.remember("тен зум", "Тензум")
+            w.refresh_personal_glossary()
+            w.team.token = "fixture"
+            path = root / "shared.json"
+
+            def share(dialog):
+                if dialog.windowTitle() == "Личный словарь":
+                    actions = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                    actions["Экспорт JSON…"].click()
+                    actions["Предложить команде…"].click()
+                else:
+                    dialog.findChild(QDialogButtonBox).buttons()[0].click()
+                return dialog.result()
+
+            def request(method, route, callback, **kwargs):
+                self.assertEqual((method, route), ("POST", "proposals"))
+                self.assertEqual(kwargs["data"], {"kind": "term", "data": {
+                    "term": "Тензум", "variants": ["тен зум"], "description": "", "exact_only": True,
+                }})
+                callback({})
+
+            with (patch.object(QDialog, "exec", share), patch.object(w.team, "request", side_effect=request) as transport,
+                  patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), ""))):
+                w.personal_glossary_open.click()
+            transport.assert_called_once()
+            self.assertEqual(parse_glossary(path.read_bytes())[1], w.personal_glossary.entries())
+            self.assertEqual(len(w.personal_glossary.entries()), 2)
 
     def test_switches_and_term_selection_survive_restart(self):
         with TemporaryDirectory() as directory, patch.object(QTimer, "singleShot"):

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLineEdit, QMessageBox
 
 from dictator_desktop.app import DictatorWindow
 from dictator_desktop.history import History, flac_duration
@@ -165,6 +165,66 @@ class MeetingWindowTests(unittest.TestCase):
         w.voice_source.click()
         self.assertEqual(w.selected, record.id)
         self.assertEqual(w.voice_filter.currentData(), "mic")
+
+    def test_explicit_voice_contact_and_directory_assignment_use_contact_ids(self):
+        w = self.window
+        record = self.open_processing_meeting()
+        text = {"start": 0, "end": 10_000, "text": "Речь участника", "tokens": []}
+        doc = make_document({"mic": True}, {"mic": [text]}, {}, "mic", None)
+        w.history.publish_speakers(record, doc, None)
+        w.task = None
+        w.display_transcript(record)
+        w.team.identity = {"server": "https://example.test", "user_id": "1", "team_id": "test"}
+        w.team.token = "test"
+        w.team.state = {"voices_mode": "approved"}
+        companies = [{"id": "a", "name": "Маяк"}, {"id": "b", "name": "Парус"}]
+        contacts = [{"id": key, "name": "Анна", "company_id": key, "role": ""} for key in ("a", "b")]
+        w.team.cache.put("directory", {"revision": 4, "companies": companies, "contacts": contacts,
+                                      "profiles": []}, private=True)
+        vector = [1.0, *([0.0] * 191)]
+        intervals = [["mic", 0, 10000]]
+        sent = []
+
+        def request(method, endpoint, callback, **kwargs):
+            if endpoint == "voices/publishing":
+                callback({"enabled": True, "contacts": [dict(row, eligible=True) for row in contacts]})
+                return
+            self.assertEqual(method, "PUT")
+            sent.append(kwargs["data"]["contact_id"])
+            callback({"id": endpoint.rsplit("/", 1)[-1], "contact_id": sent[-1]})
+
+        def select(dialog):
+            combo = next(box for box in dialog.findChildren(QComboBox) if box.accessibleName() == "Контакт в справочнике")
+            combo.setCurrentIndex(combo.findData("b"))
+            dialog.findChild(QDialogButtonBox).buttons()[0].click()
+            return dialog.result()
+
+        def worker(operation, work):
+            w.finish_voice_job("done", operation, work(Task(), lambda *_: None))
+
+        with (patch.object(w.team, "request", side_effect=request), patch.object(w.team, "check"),
+              patch.object(w.team, "refresh_directory"), patch.object(w, "start", side_effect=worker),
+              patch.object(w.runtime, "speaker_vectors", return_value=({"mic": vector}, {"mic": intervals}))):
+            with patch.object(QDialog, "exec", select):
+                w.remember_voice("mic", 0)
+            self.assertEqual(sent, ["b"])
+            self.assertEqual(w.history.profiles()[0]["name"], "Анна")
+            local = w.history.save_sample(record, w.voice_document["revision"], "mic", None, "Мой голос",
+                                          vector, intervals)
+            w.nav_directory.click()
+
+            def choose_sample(dialog):
+                combo = dialog.findChild(QComboBox)
+                self.assertEqual(combo.count(), 2)
+                combo.setCurrentIndex(combo.findData(local))
+                dialog.findChild(QDialogButtonBox).buttons()[0].click()
+                return dialog.result()
+
+            with patch.object(QDialog, "exec", choose_sample):
+                w.directory_voice.click()
+            self.assertEqual(sent, ["b", "a"])
+            self.assertFalse(w.history.queue_voice_sync(local, w.voice_sync.scope, "b"))
+            self.assertEqual(w.history.voice_sync_states()[local]["status"], "published")
 
     def test_create_contact_and_company_in_one_form(self):
         w = self.window

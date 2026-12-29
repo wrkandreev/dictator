@@ -67,7 +67,7 @@ class VoiceUploadSerializer(serializers.Serializer):
 
 
 class VoiceSerializer(VoiceUploadSerializer):
-    authorization_id = serializers.IntegerField(min_value=1)
+    authorization_id = serializers.IntegerField(min_value=1, required=False)
     identified_by = serializers.CharField(max_length=250)
 
 

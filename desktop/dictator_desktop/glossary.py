@@ -9,6 +9,7 @@ from typing import NotRequired, TypedDict
 
 
 GLOSSARY_FILENAME = "dictator-glossary.json"
+PERSONAL_GLOSSARY_FILENAME = "dictator-personal-glossary.json"
 DEFAULT_IT_GLOSSARY = Path(__file__).with_name("default_it_glossary.json")
 
 AGENT_PROMPT = """Собери корпоративный словарь для русскоязычных стенограмм Dictator.
@@ -115,22 +116,30 @@ def read_glossary(path: Path) -> list[GlossaryEntry]:
 
 def combine_glossaries(
     default: list[GlossaryEntry], custom: list[GlossaryEntry], team: list[GlossaryEntry] | None = None,
+    *, personal: list[GlossaryEntry] | None = None,
 ) -> list[GlossaryEntry]:
     # Keep conflicts within a layer for GlossaryMatcher to treat as ambiguous.
-    reserved = set()
-    merged = []
+    merged = [dict(entry, variants=list(entry.get("variants", [])), exact_only=True) for entry in personal or []]
+    corrections = {spelling_key(s): entry for entry in merged for s in (entry["term"], *entry["variants"])}
+    reserved = set(corrections)
     for layer, exact_only in ((custom, False), (team or [], False), (default, True)):
         available = []
+        inherited = set()
         for entry in layer:
-            if phrase_words(entry["term"]) in reserved:
+            key = spelling_key(entry["term"])
+            variants = [alias for alias in entry.get("variants", []) if spelling_key(alias) not in reserved]
+            if key in reserved:
+                # The selection may already be a glossary replacement. Keep its spoken forms too.
+                if key in corrections and not entry.get("ambiguous"):
+                    corrections[key]["variants"].extend(variants)
+                    inherited.update(map(spelling_key, variants))
                 continue
-            row = {**entry, "variants": [alias for alias in entry.get("variants", [])
-                                        if phrase_words(alias) not in reserved]}
+            row = {**entry, "variants": variants}
             if exact_only:
                 row["exact_only"] = True
             available.append(row)
-        reserved.update(words for entry in available for spelling in (entry["term"], *entry["variants"])
-                        if (words := phrase_words(spelling)))
+        reserved.update(inherited)
+        reserved.update(spelling_key(spelling) for entry in available for spelling in (entry["term"], *entry["variants"]))
         merged.extend(available)
     return merged
 
@@ -153,6 +162,10 @@ def normalized(word: str) -> str:
 def phrase_words(phrase: str) -> tuple[str, ...]:
     parts = WORD_SEPARATOR.split(phrase.strip())
     return tuple(map(normalized, parts)) if all(WORD.fullmatch(part) for part in parts) else ()
+
+
+def spelling_key(phrase: str) -> tuple[str, ...]:
+    return phrase_words(phrase) or (normalized(phrase.strip()),)
 
 
 def deletion_keys(word: str) -> set[str]:
@@ -183,6 +196,7 @@ def one_typo(word: str, candidate: str, uncertain: set[int]) -> bool:
 class GlossaryMatcher:
     def __init__(self, entries: list[GlossaryEntry]):
         exact = defaultdict(set)
+        literals = defaultdict(set)
         fuzzy = defaultdict(set)
         transliterated = defaultdict(set)
         for entry in entries:
@@ -191,6 +205,8 @@ class GlossaryMatcher:
             for spelling in (term, *entry.get("variants", [])):
                 words = phrase_words(spelling)
                 if not words:
+                    if entry.get("exact_only") and spelling.strip():
+                        literals[spelling.strip().casefold()].add(owner)
                     continue
                 exact[words].add(owner)
                 if entry.get("exact_only"):
@@ -202,6 +218,11 @@ class GlossaryMatcher:
                         for key in deletion_keys(word):
                             fuzzy[(words[:index], key, words[index + 1:])].add((word, owner))
         self.exact = dict(exact)
+        self.literals = {key: next(iter(names)) for key, names in literals.items() if len(names) == 1}
+        self.literal_pattern = None
+        if literals:
+            alternatives = "|".join(re.escape(s) for s in sorted(literals, key=len, reverse=True))
+            self.literal_pattern = re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.IGNORECASE)
         self.fuzzy = dict(fuzzy)
         self.transliterated = dict(transliterated)
         self.lengths = sorted({len(words) for words in exact}, reverse=True)
@@ -252,12 +273,23 @@ class GlossaryMatcher:
 
         pieces = []
         cursor = index = 0
-        while index < len(words):
+        # A correction can include punctuation, e.g. «ООО „Маяк“». Keep its span intact.
+        literals = self.literal_pattern.finditer(text) if self.literal_pattern else iter(())
+        literal = next(literals, None)
+        while index < len(words) or literal:
+            if literal and (index == len(words) or literal.start() <= words[index].start()):
+                replacement = self.literals.get(literal[0].casefold())
+                pieces.extend((text[cursor:literal.start()], replacement or literal[0]))
+                cursor = literal.end()
+                while index < len(words) and words[index].start() < cursor:
+                    index += 1
+                literal = next(literals, None)
+                continue
             start = words[index].start()
             chosen = None
             for length in self.lengths:
                 end_index = index + length
-                if end_index > len(words):
+                if end_index > len(words) or (literal and words[end_index - 1].end() > literal.start()):
                     continue
                 if any(
                     not WORD_SEPARATOR.fullmatch(text[words[i].end():words[i + 1].start()])

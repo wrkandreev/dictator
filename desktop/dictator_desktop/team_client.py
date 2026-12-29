@@ -251,6 +251,8 @@ class TeamClient(QObject):
                 self.changed.emit()
                 if changed or self.glossary_update_needed or (self.glossary_catalog is None and self.cache.get("glossary") is None):
                     self.update()
+                elif state["directory"]["revision"] != self.directory["revision"]:
+                    self.refresh_directory()
 
             self.request("GET", "state", accepted, base=base, token=token)
 

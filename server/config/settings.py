@@ -76,7 +76,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 STATIC_URL = "/static/"
 STATIC_ROOT = Path(os.environ.get("DICTATOR_STATIC_ROOT", BASE_DIR / "staticfiles"))
 TEAM_VOICES_MODE = os.environ.get("DICTATOR_VOICES_MODE", "drafts_only")
-if TEAM_VOICES_MODE not in {"drafts_only", "test", "approved"}:
+if TEAM_VOICES_MODE not in {"drafts_only", "test", "approved", "development"}:
     raise ImproperlyConfigured("Unknown DICTATOR_VOICES_MODE.")
 
 postgres_host = os.getenv("DICTATOR_DB_HOST", "")

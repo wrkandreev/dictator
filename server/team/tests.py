@@ -235,6 +235,35 @@ class TeamTests(TestCase):
         self.assertGreater(reply.json()["access_revision"], revision)
         self.assertIsNone(VoiceSample.objects.get(pk=sample.pk).vector)
 
+    @override_settings(TEAM_VOICES_MODE="development")
+    def test_development_voice_sync_respects_directory_access_and_revocation(self):
+        self.connect()
+        company = Company.objects.create(name="Маяк")
+        company.members.add(self.boris)
+        contact = Contact.objects.create(company=company, name="Анна")
+        hidden = Contact.objects.create(company=Company.objects.create(name="Парус"), name="Анна")
+        self.assertEqual(self.api.get(API + "state").json()["voices_mode"], "approved")
+        catalog = self.api.get(API + "voices/publishing").json()
+        self.assertTrue(catalog["enabled"])
+        self.assertEqual([(row["id"], row["eligible"]) for row in catalog["contacts"]], [(str(contact.pk), True)])
+        payload = {"contact_id": str(contact.pk), "duration_ms": 10_000, "model_version": EMBEDDING_VERSION,
+                   "vector": [1.0, *([0.0] * 191)]}
+        endpoint = API + f"voices/samples/{uuid4()}"
+        self.assertEqual(self.api.put(endpoint, dict(payload, contact_id=str(hidden.pk)), format="json").status_code, 404)
+        self.assertEqual(self.api.put(endpoint, payload, format="json").status_code, 201)
+        self.assertEqual(self.api.put(endpoint, payload, format="json").status_code, 200)
+        sample = VoiceSample.objects.get()
+        self.assertIsNone(sample.authorization_id)
+        request = {"company_id": str(company.pk), "contact_ids": [str(contact.pk)], "model_version": EMBEDDING_VERSION}
+        self.assertEqual(self.api.post(API + "voices/fetch", request, format="json").json()["samples"][0]["id"],
+                         str(sample.pk))
+        with override_settings(TEAM_VOICES_MODE="approved"):
+            self.assertEqual(self.api.get(API + "directory").json()["upserts"]["profiles"], [])
+        from .operations import locked_state, revoke_samples
+        revoke_samples(locked_state(), VoiceSample.objects.filter(pk=sample.pk), self.admin)
+        self.assertEqual(self.api.put(endpoint, payload, format="json").json()["code"], "voice_inactive")
+        self.assertEqual(self.api.post(API + "voices/fetch", request, format="json").json()["samples"], [])
+
     @override_settings(TEAM_VOICES_MODE="approved")
     def test_voice_publishes_directly_once_for_an_authorized_contact(self):
         self.connect()

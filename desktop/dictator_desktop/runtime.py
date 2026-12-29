@@ -21,7 +21,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from dictator_desktop.glossary import (
-    DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, GlossaryMatcher, combine_glossaries, read_glossary,
+    DEFAULT_IT_GLOSSARY, GLOSSARY_FILENAME, PERSONAL_GLOSSARY_FILENAME, GlossaryMatcher, combine_glossaries, read_glossary,
 )
 from dictator_desktop.history import History, Recording
 from dictator_desktop.speakers import (
@@ -247,6 +247,7 @@ class Runtime:
         self.voice_library = self.tools / "voice-library-0.6.0"
         self.voice_options = (False, "mic", False)
         self.glossary_options = (True, True, frozenset())
+        self.personal_glossary_enabled = True
         self.team_glossary = (0, [])
         self.server_it_terms = None
         self.pending_meeting = data_dir / "PendingMeeting"
@@ -643,7 +644,8 @@ class Runtime:
             entry for entry in self.it_glossary_terms() if entry["term"] not in disabled_terms
         ] if default_enabled else []
         custom = read_glossary(self.data_dir / GLOSSARY_FILENAME) if custom_enabled else []
-        return combine_glossaries(default, custom, self.team_glossary[1] if team is None else team)
+        personal = read_glossary(self.data_dir / PERSONAL_GLOSSARY_FILENAME) if self.personal_glossary_enabled else []
+        return combine_glossaries(default, custom, self.team_glossary[1] if team is None else team, personal=personal)
 
     def it_glossary_terms(self) -> list:
         return read_glossary(DEFAULT_IT_GLOSSARY) if self.server_it_terms is None else self.server_it_terms

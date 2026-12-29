@@ -29,6 +29,10 @@ class VoiceSync(QObject):
     def scope(self):
         return self.team.scope(self.team.identity) if self.team.identity else ""
 
+    @property
+    def enabled(self):
+        return bool(self.team.token and self.scope and self.team.state.get("voices_mode") == "approved")
+
     def session_changed(self):
         session = self.team.epoch, bool(self.team.token), self.team.state.get("voices_mode")
         if self.session != session:
@@ -46,7 +50,7 @@ class VoiceSync(QObject):
         self.sync()
 
     def sync(self):
-        if not self.team.token or not self.scope or self.team.state.get("voices_mode") != "approved":
+        if not self.enabled:
             return
         if self.active:
             self.refresh_requested = True

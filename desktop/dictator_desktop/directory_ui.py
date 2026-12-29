@@ -2,10 +2,11 @@
 
 from uuid import uuid4
 
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
 from .team_ui import action, card, save_dialog, text_label
 from .ui import catalog_selection, catalog_table, fill_catalog_table
+from .voice_library import STATES
 
 
 class DirectoryControls:
@@ -30,17 +31,29 @@ class DirectoryControls:
         lists = QHBoxLayout()
         lists.setSpacing(16)
         self.directory_companies = catalog_table("Компании", ("Компания",))
-        self.directory_people = catalog_table("Контакты", ("Имя", "Отдел или должность"))
+        self.directory_people = catalog_table("Контакты", ("Имя", "Роль"))
         for table, width in ((self.directory_companies, 2), (self.directory_people, 3)):
+            table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            table.verticalHeader().setMinimumSectionSize(34)
             surface, box = card(page)
             box.addWidget(table)
             lists.addWidget(surface, width)
         layout.addLayout(lists, 1)
+        footer = QHBoxLayout()
         self.directory_status = text_label(muted=True)
-        layout.addWidget(self.directory_status)
+        footer.addWidget(self.directory_status)
+        footer.addStretch()
+        self.directory_voice_status = text_label(muted=True)
+        self.directory_voice_status.setWordWrap(False)
+        footer.addWidget(self.directory_voice_status)
+        self.directory_voice = action("Привязать голос…", self.assign_directory_voice)
+        footer.addWidget(self.directory_voice)
+        layout.addLayout(footer)
         self.directory_selection = None
         self.directory_search.textChanged.connect(self.render_directory)
         self.directory_companies.currentItemChanged.connect(self.render_directory_contacts)
+        self.directory_people.currentItemChanged.connect(self.update_directory_voice)
+        self.voice_sync.changed.connect(self.update_directory_voice)
         return page
 
     def refresh_visible_directory(self):
@@ -83,6 +96,71 @@ class DirectoryControls:
             message = ""
         self.directory_status.setText(message)
         self.directory_status.setVisible(bool(message))
+        self.update_directory_voice()
+
+    def update_directory_voice(self, *_):
+        if self.pages.currentWidget() is not self.directory_page:
+            return
+        contact = catalog_selection(self.directory_people)
+        available = bool(contact and self.voice_sync.enabled)
+        self.directory_voice.setVisible(available)
+        self.directory_voice_status.setVisible(available)
+        if available:
+            count = sum(item["contact_id"] == contact for item in self.team.directory["profiles"])
+            pending = [item["status"] for item in self.history.voice_sync_states().values()
+                       if item["scope"] == self.voice_sync.scope and item["contact"] == contact
+                       and item["status"] != "published"]
+            status = f"Образцов в команде — {count}"
+            if pending:
+                status += f" · {STATES[pending[0]][0]}"
+            self.directory_voice_status.setText(status)
+
+    def assign_directory_voice(self):
+        contact_id = catalog_selection(self.directory_people)
+        directory = self.team.directory
+        contact = next((item for item in directory["contacts"] if item["id"] == contact_id), None)
+        if not contact or not self.voice_sync.enabled:
+            return
+        scope = self.voice_sync.scope
+        states = self.history.voice_sync_states()
+        samples = QComboBox()
+        samples.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        samples.setAccessibleName("Сохранённый образец")
+        samples.addItem("Выберите образец", None)
+        for profile in self.history.profiles():
+            for sample, source in profile["samples"]:
+                entry = states.get(sample)
+                if entry and (entry["contact"] or self.sample_status(entry) not in
+                              {"queued", "waiting_contact", "ambiguous", "error"}):
+                    continue
+                samples.addItem(f'{profile["name"]} · {source}', sample)
+        if samples.count() == 1:
+            QMessageBox.information(self, "Привязать голос",
+                                    "Нет свободных образцов. В стенограмме нажмите на имя рядом с репликой, "
+                                    "выберите «Сохранить голос» и укажите контакт.")
+            return
+        dialog, form, save, status = save_dialog(self, "Привязать голос", "Привязать")
+        company = next(item for item in directory["companies"] if item["id"] == contact["company_id"])
+        form.addRow("Контакт", text_label(f'{contact["name"]} · {company["name"]}'))
+        form.addRow("Образец", samples)
+        status.setText("Признаки выбранного голоса отправятся на сервер команды.")
+        save.setEnabled(False)
+        samples.currentIndexChanged.connect(lambda _: save.setEnabled(bool(samples.currentData())))
+
+        def assign():
+            if (not self.voice_sync.enabled or scope != self.voice_sync.scope
+                    or contact not in self.team.directory["contacts"]):
+                status.setText("Контакт изменился или недоступен. Откройте справочник заново.")
+                return
+            if not self.history.queue_voice_sync(samples.currentData(), scope, contact_id):
+                status.setText("Образец уже привязан или недоступен. Выберите другой.")
+                return
+            dialog.accept()
+            self.voice_sync.sync()
+            self.update_directory_voice()
+
+        save.clicked.connect(assign)
+        dialog.exec()
 
     def create_directory_entry(self, *, contact):
         if not self.team.token:

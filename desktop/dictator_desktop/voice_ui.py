@@ -95,7 +95,7 @@ class VoiceControls:
             paragraphs.append(
                 f'<p style="margin-bottom: 12px"><a style="color: {ACCENT}" href="play/{index}">{time}</a>'
                 f'&nbsp;&nbsp;<a style="color: {INK}" href="edit/{index}"><b>{name}</b></a>'
-                f'<small>{extra}</small><br/>{escape(row["text"])}</p>'
+                f'<small>{extra}</small><br/><span style="white-space: pre-wrap">{escape(row["text"])}</span></p>'
             )
         y = self.transcript.verticalScrollBar().value()
         self.transcript.setHtml(f'<body style="color: {INK}; font-size: 15px">{"".join(paragraphs)}</body>')
@@ -393,6 +393,19 @@ class VoiceControls:
         profile.currentIndexChanged.connect(lambda value: name.setEnabled(value == 0))
         form.addRow("Профиль", profile)
         form.addRow("Имя", name)
+        scope = self.voice_sync.scope
+        directory = self.team.directory
+        contacts = {item["id"]: item for item in directory["contacts"]}
+        contact = QComboBox()
+        if self.voice_sync.enabled and contacts:
+            companies = {item["id"]: item["name"] for item in directory["companies"]}
+            contact.setAccessibleName("Контакт в справочнике")
+            contact.addItem("Подобрать по имени", None)
+            for item in sorted(contacts.values(), key=lambda row: row["name"].casefold()):
+                company = companies.get(item["company_id"], "")
+                contact.addItem(f'{item["name"]} · {company}', item["id"])
+            form.addRow("Контакт", contact)
+            contact.currentIndexChanged.connect(lambda _: form.setRowVisible(name, contact.currentData() is None))
         layout.addLayout(form)
         layout.addWidget(text_label("Отметьте от 8 до 30 секунд чистой речи участника.", muted=True))
         excerpts = QListWidget()
@@ -427,7 +440,7 @@ class VoiceControls:
 
         layout.addWidget(action("Прослушать фрагмент", listen), 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(text_label(
-            "Голос сохранится в библиотеке. Если контакт подтверждён в команде, признаки голоса опубликуются автоматически.",
+            "Голос сохранится в библиотеке. При привязке к контакту признаки голоса отправятся на сервер команды.",
             muted=True,
         ))
         error = text_label(muted=True)
@@ -447,7 +460,13 @@ class VoiceControls:
                 if not 8000 <= sum(end - start for _, start, end in selected) <= 30_000:
                     raise ValueError("Выберите от 8 до 30 секунд речи.")
                 profile_id = profile.currentData()
-                selection = profile_id, (profile.currentText() if profile_id else clean_name(name.text())), selected
+                contact_id = contact.currentData()
+                if contact_id and (scope != self.voice_sync.scope or not self.voice_sync.enabled
+                                   or contacts[contact_id] not in self.team.directory["contacts"]):
+                    raise ValueError("Контакт изменился или недоступен. Откройте окно заново.")
+                display_name = contacts[contact_id]["name"] if contact_id else name.text()
+                display_name = profile.currentText() if profile_id else clean_name(display_name)
+                selection = profile_id, display_name, selected, contact_id
             except ValueError as problem:
                 error.setText(str(problem))
                 return
@@ -459,8 +478,7 @@ class VoiceControls:
         self.stop_replica()
         if not selection:
             return
-        profile_id, display_name, selected = selection
-        scope = self.voice_sync.scope
+        profile_id, display_name, selected, contact_id = selection
 
         def work(task, progress):
             vectors, excerpts = self.runtime.speaker_vectors(
@@ -470,7 +488,7 @@ class VoiceControls:
                 raise ValueError("Нужно не менее 8 секунд речи участника без эха и одновременных реплик.")
             task.check()
             return self.history.save_sample(record, document["revision"], speaker, profile_id, display_name,
-                                            vectors[speaker], excerpts[speaker], sync_scope=scope)
+                                            vectors[speaker], excerpts[speaker], sync_scope=scope, contact=contact_id)
 
         self.start("voices_sample", work)
 
